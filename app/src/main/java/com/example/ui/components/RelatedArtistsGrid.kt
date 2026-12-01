@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -468,13 +470,168 @@ fun RelatedArtistCard(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
+        } else if (!artist.category.isNullOrBlank()) {
+          Text(
+            text = artist.category,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
         }
         Text(
-          text = stringResource(R.string.fans_label_format, formatFanCount(artist.fanCount)),
+          text = if (artist.fanCount > 0) {
+            stringResource(R.string.fans_label_format, formatFanCount(artist.fanCount))
+          } else {
+            artist.source ?: stringResource(R.string.external_artist_source_fallback)
+          },
           style = MaterialTheme.typography.labelMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
           maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
         )
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun OrbitResearchSummaryCard(
+  research: com.example.data.OrbitResearchSummary,
+  onOpenSourceUrl: (String) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Surface(
+    shape = RoundedCornerShape(18.dp),
+    color = MaterialTheme.colorScheme.surfaceContainer,
+    modifier = modifier
+      .fillMaxWidth()
+      .border(
+        width = 1.dp,
+        color = MaterialTheme.colorScheme.outlineVariant,
+        shape = RoundedCornerShape(18.dp),
+      )
+      .testTag("orbit_research_summary_card"),
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(14.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = stringResource(R.string.research_source_kicker),
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.secondary,
+        )
+        Surface(
+          shape = RoundedCornerShape(8.dp),
+          color = MaterialTheme.colorScheme.secondaryContainer,
+        ) {
+          Text(
+            text = research.primarySource,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+          )
+        }
+      }
+
+      if (research.allMusicCategories.isNotEmpty()) {
+        androidx.compose.foundation.layout.FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          research.allMusicCategories.forEach { group ->
+            Surface(
+              shape = RoundedCornerShape(8.dp),
+              color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+              Text(
+                text = "${group.heading} (${group.artists.size})",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+              )
+            }
+          }
+        }
+      }
+
+      if (research.lastFmTags.isNotEmpty()) {
+        androidx.compose.foundation.layout.FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          research.lastFmTags.take(6).forEach { tag ->
+            Surface(
+              shape = RoundedCornerShape(999.dp),
+              color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+            ) {
+              Text(
+                text = tag,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+              )
+            }
+          }
+        }
+      }
+
+      if (research.sideProjectNotes.isNotEmpty()) {
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+          research.sideProjectNotes.take(3).forEach { note ->
+            Text(
+              text = "• $note",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+      }
+
+      if (!research.transparencyNote.isNullOrBlank()) {
+        Text(
+          text = research.transparencyNote,
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+        )
+      }
+
+      if (research.sources.isNotEmpty()) {
+        androidx.compose.foundation.layout.FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          research.sources.take(6).forEach { src ->
+            Surface(
+              onClick = { onOpenSourceUrl(src.uri) },
+              shape = RoundedCornerShape(10.dp),
+              color = MaterialTheme.colorScheme.surfaceContainerHigh,
+              modifier = Modifier.border(
+                width = 1.dp,
+                color = MaterialTheme.colorScheme.outline,
+                shape = RoundedCornerShape(10.dp),
+              ),
+            ) {
+              Text(
+                text = "${src.domainLabel} ↗",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.tertiary,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+              )
+            }
+          }
+        }
       }
     }
   }

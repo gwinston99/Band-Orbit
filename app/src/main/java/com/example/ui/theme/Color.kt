@@ -45,3 +45,19 @@ val AmberOnLightContainer = Color(0xFF2E1800)
 val MintLightTertiary = Color(0xFF006B4B)
 val MintLightContainer = Color(0xFF9DF5CF)
 val MintOnLightContainer = Color(0xFF002115)
+
+// Playlist Vibe Accent Palette
+val VibeDeepCutsAccent = Color(0xFFF5A623)
+val VibeDeepCutsText = Color(0xFFFFDBA3)
+
+val VibeHighEnergyAccent = Color(0xFFFF7A59)
+val VibeHighEnergyText = Color(0xFFFFD0C4)
+
+val VibeFocusAccent = Color(0xFFA78BFA)
+val VibeFocusText = Color(0xFFDDD6FE)
+
+val VibeLiveAccent = Color(0xFFFF5733)
+val VibeLiveText = Color(0xFFFFB5A3)
+
+val VibeChillAccent = Color(0xFF2CE5A7)
+val VibeChillText = Color(0xFF9DF5CF)

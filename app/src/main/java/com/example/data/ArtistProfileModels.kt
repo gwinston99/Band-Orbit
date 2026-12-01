@@ -54,6 +54,20 @@ data class MusicBrainzArtistDetailDto(
   @Json(name = "life-span") val lifeSpan: MusicBrainzLifeSpanDto? = null,
   val genres: List<MusicBrainzTagDto>? = null,
   val tags: List<MusicBrainzTagDto>? = null,
+  val relations: List<MusicBrainzRelationDto>? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class MusicBrainzRelationDto(
+  val type: String? = null,
+  val direction: String? = null,
+  val artist: MusicBrainzRelationArtistDto? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class MusicBrainzRelationArtistDto(
+  val id: String? = null,
+  val name: String? = null,
 )
 
 @JsonClass(generateAdapter = true)

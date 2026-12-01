@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -94,6 +95,7 @@ import com.example.ui.components.ArtistProfileSheet
 import com.example.ui.components.BandSearchHeader
 import com.example.ui.components.MiniPreviewPlayer
 import com.example.ui.components.OrbitDepthToggleBar
+import com.example.ui.components.OrbitResearchSummaryCard
 import com.example.ui.components.RelatedArtistCard
 import com.example.ui.components.RelatedFilterBar
 import com.example.ui.components.RelatedSectionHeader
@@ -241,12 +243,16 @@ fun BandOrbitScreen(
         onRetry = viewModel::openArtistProfile,
       )
 
-      // YouTube Music Playlist Builder Bottom Sheet
+      // 3-Stage YouTube Music Playlist Builder Bottom Sheet
       YtmPlaylistBuilderSheet(
         sheetState = uiState.ytmPlaylistSheet,
         audioState = audioState,
         onDismiss = viewModel::closeYtmPlaylistBuilder,
+        onSelectStyle = viewModel::onSelectPlaylistStyle,
+        onSelectScope = viewModel::onSelectPlaylistScope,
         onTitleChange = viewModel::onPlaylistTitleChange,
+        onGeneratePlaylist = { viewModel.generateYtmPlaylist(isReshuffle = false) },
+        onBackToOptions = viewModel::returnToPlaylistOptions,
         onToggleEntry = viewModel::togglePlaylistEntry,
         onShuffleMix = viewModel::shuffleYtmPlaylist,
         onToggleTrackPreview = viewModel::toggleTrackPreview,
@@ -267,6 +273,7 @@ fun BandOrbitScreen(
             )
           val text = YtmPlaylistBuilderRepository.formatShareableTracklist(
             playlistTitle = sheet.playlistTitle,
+            style = sheet.playlistStyle,
             entries = sheet.entries,
             queueUrl = url,
           )
@@ -282,6 +289,7 @@ fun BandOrbitScreen(
             )
           val text = YtmPlaylistBuilderRepository.formatShareableTracklist(
             playlistTitle = sheet.playlistTitle,
+            style = sheet.playlistStyle,
             entries = sheet.entries,
             queueUrl = url,
           )
@@ -314,12 +322,17 @@ private fun openInYouTubeMusic(context: Context, url: String) {
 
   if (!launchedApp) {
     // Fallback to browser (still pointing at https://music.youtube.com/...)
-    runCatching {
-      val browserIntent = Intent(Intent.ACTION_VIEW, uri).apply {
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      }
-      context.startActivity(browserIntent)
+    openExternalUrl(context, url)
+  }
+}
+
+private fun openExternalUrl(context: Context, url: String) {
+  if (!url.startsWith("http://") && !url.startsWith("https://")) return
+  runCatching {
+    val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
+    context.startActivity(browserIntent)
   }
 }
 
@@ -724,10 +737,10 @@ private fun OrbitLoadedContent(
   }
 
   BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-    val isWideLayout = maxWidth >= 820.dp
+    val isWideLayout = maxWidth >= 900.dp
 
     if (isWideLayout) {
-      // Adaptive Two-Pane Layout for Tablets & Unfolded Foldables
+      // Adaptive Two-Pane Layout for Tablets & Unfolded Foldables (390dp Spotlight + 1fr Related)
       Row(
         modifier = Modifier
           .fillMaxSize()
@@ -736,7 +749,7 @@ private fun OrbitLoadedContent(
       ) {
         Column(
           modifier = Modifier
-            .weight(0.42f)
+            .width(390.dp)
             .fillMaxHeight()
             .verticalScroll(rememberScrollState())
             .navigationBarsPadding()
@@ -755,7 +768,7 @@ private fun OrbitLoadedContent(
 
         Column(
           modifier = Modifier
-            .weight(0.58f)
+            .weight(1f)
             .fillMaxHeight(),
         ) {
           RelatedArtistsPane(
@@ -850,6 +863,7 @@ private fun RelatedArtistsPane(
   onToggleTrack: (Track) -> Unit,
   modifier: Modifier = Modifier,
 ) {
+  val context = LocalContext.current
   val secondOrderCount = secondOrderData
     ?.takeIf { it.centerArtistId == orbit.artist.id }
     ?.secondOrderArtists
@@ -917,6 +931,14 @@ private fun RelatedArtistsPane(
           )
         }
       }
+      orbit.research?.let { research ->
+        item(key = "research_summary_orbit") {
+          OrbitResearchSummaryCard(
+            research = research,
+            onOpenSourceUrl = { uri -> openExternalUrl(context, uri) },
+          )
+        }
+      }
     }
   } else {
     LazyVerticalGrid(
@@ -959,6 +981,15 @@ private fun RelatedArtistsPane(
           secondOrderCount = secondOrderCount,
           onDepthModeChange = onDepthModeChange,
         )
+      }
+
+      orbit.research?.let { research ->
+        item(span = { GridItemSpan(maxLineSpan) }, key = "research_summary_cards") {
+          OrbitResearchSummaryCard(
+            research = research,
+            onOpenSourceUrl = { uri -> openExternalUrl(context, uri) },
+          )
+        }
       }
 
       if (orbit.relatedArtists.size > 6) {

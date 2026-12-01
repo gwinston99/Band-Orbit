@@ -1,0 +1,531 @@
+BandOrbit — Technical & Functional Specification (Android Jetpack Compose Replication Guide)
+1. Executive Overview & System Architecture
+BandOrbit is a related-artists music discovery app that combines Gemini AI music research (modeling the @related-artists workflow across AllMusic, Last.fm, Wikipedia, and Discogs), live public catalog metadata (Deezer, MusicBrainz, TheAudioDB, Wikipedia), 30-second audio previews, an interactive 1st- and 2nd-order Sonic Orbit Map, and a 25-track YouTube Music Playlist Builder supporting 5 curated vibes.
+Recommended Native Android Architecture
+Because GEMINI_API_KEY must never be embedded in a client APK, keep the existing Node.js API server (server.mjs, e.g., hosted on your DreamHost server) as the backend proxy and have the Jetpack Compose app consume its JSON REST endpoints. If you instead call Gemini directly from Android, use Firebase AI Logic (formerly Vertex AI in Firebase) with App Check rather than bundling a raw API key.
+Layer	Web App Implementation	Android Jetpack Compose Equivalent
+UI	Vanilla DOM + CSS Grid/Flex + SVG	Jetpack Compose (Material 3, LazyVerticalGrid, ModalBottomSheet, Canvas)
+State	Single global JS state object	ViewModel + StateFlow<BandOrbitUiState> (UDF)
+Networking	fetch() to /api/*	Ktor Client or Retrofit + kotlinx.serialization
+Image Loading	<img> with loading="lazy"	Coil 3 (AsyncImage)
+Audio Previews	HTML5 new Audio()	Jetpack Media3 (ExoPlayer)
+Local Persistence	localStorage (bandorbit_recent_explorations_v1)	Preferences DataStore or Room (max 24 entries)
+Deep Links / Share	window.open / navigator.share / Clipboard	Intent.ACTION_VIEW, Intent.ACTION_SEND, ClipboardManager
+2. Design System & Visual Tokens
+BandOrbit uses a dark, vinyl/cosmic-inspired palette with three semantic accents: Coral/Primary (center artist, actions, Live), Amber/Secondary (1st-order matches, Deep Cuts, kickers), and Mint/Tertiary (2nd-order network, Chill, recent history).
+Color Palette
+Token	Hex	Role
+bg	#100D13	App background (radial gradient top-right #23162A -> #100D13 at 55%)
+surface	#17131B	Modal sheet surface, filter inputs
+card	#211B26	Primary cards, radio rows, playlist track rows, segmented track
+cardHigh	#2B2432	Elevated chips, recent cards, icon buttons, inspector card
+outline	#3E3447	Modal border, outline buttons, hover border
+outlineSubtle	#2D2535	Default 1dp card/input/divider strokes
+primary	#FF5733	Primary CTA fill (text on primary: #1A0703), center orbit ring, Live accent
+primaryDeep	#471408	Playing track pill, active trail chip, Genre tag background
+primarySoft	#FFB5A3	Text on primaryDeep, Live badge text
+secondary	#F5A623	Section kickers, 1st-order ring/lines, Deep Cuts accent
+secondaryDeep	#422904	Style tag background
+secondarySoft	#FFDBA3	Category labels, Deep Cuts active title & badge text
+tertiary	#2CE5A7	2nd-order ring/lines/badges, Chill accent, Mood accent
+tertiaryDeep	#073828	Mood tag, 2nd-order badge, recent count badge
+tertiarySoft	#9DF5CF	Text on tertiaryDeep, Chill active title
+text	#F5EFE6	Primary foreground text (warm off-white)
+textMuted	#C2B7C8	Secondary copy, placeholders, subtitles
+error	#FF7A70	Error messages
+Playlist Vibe Accent Overrides
+Vibe ID	Radio Accent	Active Row Bg	Active Border	Active Title / Badge Text
+deep-cuts	#F5A623	rgba(245,166,35,0.12)	rgba(245,166,35,0.72)	#FFDBA3
+high-energy	#FF7A59	rgba(255,122,89,0.14)	rgba(255,122,89,0.78)	#FFD0C4
+focus	#A78BFA	rgba(167,139,250,0.14)	rgba(167,139,250,0.78)	#DDD6FE
+live	#FF5733	rgba(255,87,51,0.14)	rgba(255,87,51,0.78)	#FFB5A3
+chill	#2CE5A7	rgba(44,229,167,0.12)	rgba(44,229,167,0.75)	#9DF5CF
+Typography
+Display Font (Syne, Bold 700 / ExtraBold 800): Brand title (20sp), Hero headline (24–32sp), Spotlight artist name (22sp), Related title (22sp), Modal titles (22sp), 2nd-order section heading (19sp).
+Body Font (Plus Jakarta Sans, 400/500/600/700): Inputs (15sp), card names (15sp), buttons (13–15sp), bio text (14sp, line-height 1.6x), radio labels (14sp bold) & descriptions (12sp).
+Mono Font (JetBrains Mono, 500/700): Tagline (10sp, +0.08em), kickers (11sp uppercase +0.08em), rank/style/order badges (9–10sp), fan counts (11sp), durations (10sp), step numbers (01, 02, 03).
+Corner Radii & Touch Targets
+Hero / Spotlight / Orbit Map / Center-State cards: 24dp
+Artist cards / Inspector / Tag box / Mini-player: 20dp
+Modal bottom sheet top corners: 28dp (all four 28dp on tablet dialogs >= 680dp)
+Primary buttons / Search box / Depth bar: 16dp (min height 48dp)
+Radio rows / Track rows / Outline buttons / Filter input: 14dp
+Badges / Pills: 8–10dp (style badges are full pill 999dp)
+3. Complete User Flows
+Flow 1: Home & Recent Explorations
+App opens on screen = HOME with the sticky top header (brand logo + search bar) and main content:
+Hero Card: 16:9 vinyl/orbital artwork fading via bottom scrim into card surface, headline "Map any band's sonic universe", and descriptive subtitle.
+Recent Explorations Section:
+Header: "↺ RECENT EXPLORATIONS", count badge ("{N} saved"), and "Clear" button (when count > 0).
+Empty state card: "Your recent explorations will appear here".
+Populated grid: Up to 24 persisted artist cards (avatar with mint ring, name, formatted fan count, and individual "✕" remove button).
+Tapping a recent card loads that artist directly via /api/artist/orbit (if numeric id exists) or /api/search (if name-only).
+Flow 2: Band Search & Flag Parsing
+User types into the search bar (max 120 chars) and submits (Find button or keyboard Search IME action).
+Input Parser (parseSearchInput):
+Strips optional leading @related-artists or /related-artists prefix.
+Detects --extended flag -> sets depthMode = EXTENDED and removes flag from query.
+Detects --simple flag -> sets depthMode = SIMPLE and removes flag from query.
+Collapses whitespace. Aborts if empty.
+Resets relatedFilter, selectedOrbitNodeId, secondOrderData, secondOrderError, sets screen = LOADING ("Researching AllMusic & Last.fm related artists for {artistName}...").
+Calls GET /api/search?q={artistName}:
+If data.empty == true: screen = EMPTY (shows "No bands matched \"{query}\"" + up to 6 recent exploration quick-chips).
+On error: screen = ERROR (shows "Signal lost", server error message, and "Try again" button).
+On success: sets orbit, alternateMatches, trail = [orbit.artist], records artist to persistent recent history, sets screen = LOADED.
+If depthMode == EXTENDED, automatically triggers loadSecondOrderForCurrent().
+Flow 3: Exploring / Pivoting to Another Artist & Trail Navigation
+Triggered by tapping:
+An Alternate Match chip (replaceLast = true)
+An artist card's circular → Pivot button (replaceLast = false)
+The Orbit Map inspector's Explore orbit → button (or double-tapping a selected orbit node)
+The Profile modal's Explore Related Artists button
+A Breadcrumb Trail chip (jumps back and truncates the trail to that index)
+Closes open modals, calls GET /api/artist/orbit?id={id}&name={name}.
+Trail Update Logic:
+If replaceLast == true: replaces the last trail item with the new artist and swaps the previous center artist back into alternateMatches.
+Else: if artist already exists in trail, truncates trail to 0..idx; otherwise appends artist and clears alternateMatches.
+Trail bar appears in the sticky header whenever trail.size > 1, showing YOUR TRAIL + horizontally scrollable chips separated by ›.
+Flow 4: Depth Mode Switching (Simple - 1st vs. Extended - 2nd)
+Two-column toggle bar in the Related column:
+Simple - 1st (Direct AllMusic / Last.fm, amber active tint)
+Extended - 2nd (Recurring & 2nd-order lineage / "Expanding 2nd-order..." / "{N} extended", mint active tint)
+Switching to EXTENDED clears selectedOrbitNodeId and calls GET /api/artist/second-order?id={centerId}&name={centerName} (skipped if already cached for centerId in client state).
+Flow 5: View Mode Switching (Cards vs. Orbit Map)
+Segmented control in the Related header: Cards (default) | Orbit Map.
+Cards View:
+Shows a live client-side search filter input ("Filter related artists...") when orbit.relatedArtists.size > 6.
+Filters 1st-order cards by artist.name and 2nd-order cards by artist.name OR any connectedVia parent name.
+Displays 1st-order cards grid (#1, #2, #3 coral badge; #4+ dark badge; category label; fan count).
+When depthMode == EXTENDED: appends a "2nd-Order Discoveries" heading and a mint-accented cards grid (2ND mint badge, "via {parent1, parent2}" lineage label).
+Tapping a card body opens the Artist Profile Modal; tapping the → button pivots to that artist's orbit.
+Orbit Map View:
+Interactive square radial visualization (440dp max width in Simple, 500dp max in Extended) with concentric rings and connecting lines.
+Tap Center Node: opens center artist's Profile Modal.
+Tap Orbiting Node (1st time): selects it, scales avatar (48dp + 1.12x), highlights its connecting line(s) (coral for 1st-order, mint for 2nd-order) and dims unrelated lines, and reveals an Inspector Card below the map showing lineage (1ST ORDER · DIRECT MATCH or 2ND ORDER · VIA ...), fan count, ⓘ Profile, and Explore orbit → buttons.
+Tap Already-Selected Orbiting Node (2nd time): pivots immediately to that artist's orbit.
+Tap Empty Map Background: deselects node and hides Inspector Card.
+Flow 6: Artist Brief Profile Modal
+Opens as a bottom sheet (phone) or centered modal dialog (>= 680dp).
+Displays artist avatar (conic gradient vinyl ring), name, origin · Est. formedYear, fan count, and close button while loading GET /api/artist/profile?id={id}&name={name}.
+Once loaded, renders:
+Tag Box: GENRES (coral pills), MOODS (mint pills), STYLES (amber pills) — shows "Not listed in catalog" if empty.
+Brief Profile: 2–3 sentence summary (<= 340 chars) with "Read full bio" / "Show brief" toggle when fullBio.length > briefBio.length + 25.
+Top Tracks · 30s Preview: Up to 4 full-width playable track rows.
+Footer Actions: "Explore Related Artists" (omitted if already the active center artist) and "YouTube Music ↗" external search link.
+Flow 7: 30-Second Audio Preview Mini-Player
+Available from Spotlight Top Tracks, Profile Modal Top Tracks, and Playlist Builder Track Rows (disabled if previewUrl == null).
+Tapping a track:
+If same track is loaded: toggles play/pause.
+If new track: loads previewUrl (Deezer 30s MP3), resets progress to 0, begins playback.
+Renders a floating bottom bar (mini-player) with spinning album art (5.5s linear loop while playing), "NOW SPINNING · 30S PREVIEW", track title, artist name, Play/Pause button, Stop (✕) button, and a 3dp bottom progress bar.
+Flow 8: YouTube Music Playlist Builder (3-Stage Modal)
+Triggered by ▶ Build YouTube Music Playlist on the Spotlight Card.
+Stage 1: CONFIGURE ("Playlist Options")
+Step 01 — CHOOSE PLAYLIST VIBE (single-select RadioButton list):
+Deep Cuts (DEEP CUT): "Skip the radio hits for cult album tracks, B-sides & underrated gems"
+High Energy (HIGH ENERGY): "Loud, uptempo & driving standouts built for momentum"
+Focus (FOCUS): "Instrumentals, hypnotic grooves & steady textures for deep work"
+Live (LIVE): "Iconic live albums, onstage renditions & studio sessions"
+Chill (CHILL): "Mellow, atmospheric, downtempo & late-night cuts"
+Step 02 — ARTIST ORBIT SCOPE (2-column RadioButton grid, stacks to 1-col on < 480dp):
+Direct - 1st Order ({seedArtist} + direct matches)
+Extended - 1st & 2nd (Wider discovery across 2nd-order)
+Defaults to matching the current screen's depthMode.
+Step 03 — PLAYLIST TITLE (full-width editable text field):
+Auto-generates default title whenever titleCustomized == false:
+Simple: "{Artist} - Related Artists {StyleLabel}"
+Extended: "{Artist} - Extended {StyleLabel} Mix"
+Editing manually sets titleCustomized = true so toggling radio options won't overwrite the user's title.
+Primary CTA: "▶ Generate 25-Track {StyleLabel} Playlist" -> advances to Stage 2.
+Stage 2: LOADING
+Spinning vinyl loader + status text ("Curating 25 {style} picks [across 1st & 2nd-order orbits] & matching YouTube Music IDs...").
+← Change Options button cancels the in-flight response (by incrementing requestId) and returns to Stage 1.
+Stage 3: READY
+Top Controls Row: Editable playlist title input, ← Options (back to Stage 1), and ⇄ Fresh {StyleLabel} (increments shuffleOffset += 5, appends current tracks to excludeTracks capped at last 50, re-calls /api/ytm/build).
+Error State (if failed): Error message + ← Change Options & Try Again.
+Stats Row: "{StyleLabel} Focus - matched {matched} of {total} on YouTube Music" and "{selectedCount} selected".
+Scrollable Tracklist (max ~360dp height): Each row has:
+Checkbox (isSelected; toggling clears resolvedPlaylistUrl so a fresh YTM queue URL is resolved on launch)
+40dp album cover button (plays/pauses 30s preview)
+Track title, style badge (DEEP CUT, LIVE, etc.), optional 2ND mint badge (if orbitOrder == 2), artist name + "YTM Ready" (mint) or "Search link" (muted), and sub-line "{albumTitle} - {cutReason}"
+External link button (↗) opening https://music.youtube.com/watch?v={videoId} (or YTM search fallback).
+Primary Action: ▶ Open Playlist in YouTube Music — if resolvedPlaylistUrl is cached, opens it immediately; otherwise calls POST /api/ytm/resolve-playlist with selected videoIds and launches the URL in YouTube Music (Intent.ACTION_VIEW).
+Secondary Actions: Copy Tracklist (copies formatted plain text + all track URLs + queue URL, shows "✓ Playlist & YTM links copied" for 2.2s) and Share (Android Share Sheet with same formatted text).
+4. UI Components & Orbit Map Geometry
+Responsive Layout
+Compact (< 900dp, phones): Single vertical column: Spotlight Card followed by Related Artists Column.
+Expanded (>= 900dp, tablets/foldables): Two-pane grid: sticky left Spotlight column (390dp fixed width) + right Related Artists column (1fr).
+Interactive Orbit Map Geometry (Compose Canvas + Overlay Nodes)
+Coordinate space normalized to 0..100 (cx = 50, cy = 50), scaled to a square container:
+Simple Mode (!isExtended):
+Takes up to 12 first-order artists.
+rInner = 25, rOuter = 41.
+Inner ring: first min(5, total) artists spaced evenly starting at -π/2 (12 o'clock):
+angle = -π/2 + (2π * i) / innerCount
+Outer ring: remaining artists offset by half a step:
+angle = -π/2 + π / outerCount + (2π * idx) / outerCount
+Lines: Center (50, 50) -> each 1st-order node.
+Node sizes: Center 74dp, Inner 48dp, Outer 42dp, Selected 48dp (scale = 1.12f).
+Extended Mode (isExtended):
+rInner = 23, rOuter = 42.
+Inner ring: up to 6 innerParents spaced evenly (sectorStep = 2π / parents.size, starting at -π/2).
+Outer ring: up to 12 secondOrderArtists, assigned greedily to their first connectedVia parent that has < 2 children:
+1 child -> angle = parentAngle
+2 children -> angle = parentAngle ± (sectorStep * 0.24)
+Lines: Center -> each 1st-order parent (amber/coral); each 2nd-order node -> all of its connectedVia parents present on the inner ring (mint).
+Node sizes: Center 64dp, 1st-order 44dp, 2nd-order 36dp, Selected 48dp (scale = 1.12f).
+Ring Styling:
+Inner ring: dashed stroke, rgba(245,166,35,0.32).
+Outer ring: solid rgba(120,105,138,0.42) in Simple; dashed rgba(44,229,167,0.36) in Extended.
+5. Client State Logic (Kotlin Models)
+Kotlin
+enum class ScreenState { HOME, LOADING, LOADED, EMPTY, ERROR }
+enum class ViewMode { CARDS, ORBIT }
+enum class DepthMode { SIMPLE, EXTENDED }
+enum class PlaylistStyle(val id: String, val label: String, val badge: String, val description: String) {
+    DEEP_CUTS("deep-cuts", "Deep Cuts", "DEEP CUT", "Skip the radio hits for cult album tracks, B-sides & underrated gems"),
+    HIGH_ENERGY("high-energy", "High Energy", "HIGH ENERGY", "Loud, uptempo & driving standouts built for momentum"),
+    FOCUS("focus", "Focus", "FOCUS", "Instrumentals, hypnotic grooves & steady textures for deep work"),
+    LIVE("live", "Live", "LIVE", "Iconic live albums, onstage renditions & studio sessions"),
+    CHILL("chill", "Chill", "CHILL", "Mellow, atmospheric, downtempo & late-night cuts"),
+}
+enum class YtmModalStage { CONFIGURE, LOADING, READY }
+
+data class BandOrbitUiState(
+    val screen: ScreenState = ScreenState.HOME,
+    val query: String = "",
+    val loadingText: String = "",
+    val errorMessage: String = "",
+    val orbit: ArtistOrbit? = null,
+    val alternateMatches: List<Artist> = emptyList(),
+    val viewMode: ViewMode = ViewMode.CARDS,
+    val depthMode: DepthMode = DepthMode.SIMPLE,
+    val secondOrderData: SecondOrderResponse? = null,
+    val isLoadingSecondOrder: Boolean = false,
+    val secondOrderError: String? = null,
+    val relatedFilter: String = "",
+    val selectedOrbitNodeId: String? = null,
+    val trail: List<Artist> = emptyList(),
+    val recentExplorations: List<RecentExploration> = emptyList(),
+    val preferredPlaylistStyle: PlaylistStyle = PlaylistStyle.DEEP_CUTS,
+    val profileModal: ProfileModalState = ProfileModalState(),
+    val ytmModal: YtmModalState = YtmModalState(),
+    val audioPlayer: AudioPlayerState = AudioPlayerState(),
+)
+
+data class ProfileModalState(
+    val open: Boolean = false,
+    val loading: Boolean = false,
+    val artist: Artist? = null,
+    val data: ArtistProfile? = null,
+    val error: String? = null,
+    val expandedBio: Boolean = false,
+)
+
+data class YtmModalState(
+    val open: Boolean = false,
+    val stage: YtmModalStage = YtmModalStage.CONFIGURE,
+    val loading: Boolean = false,
+    val launching: Boolean = false,
+    val title: String = "",
+    val titleCustomized: Boolean = false,
+    val seedArtistName: String = "",
+    val includesSecondOrder: Boolean = false,
+    val playlistStyle: PlaylistStyle = PlaylistStyle.DEEP_CUTS,
+    val entries: List<PlaylistEntry> = emptyList(),
+    val excludeTracks: List<String> = emptyList(),
+    val resolvedPlaylistUrl: String? = null,
+    val shuffleOffset: Int = 0,
+    val requestId: Int = 0,
+    val error: String? = null,
+    val copied: Boolean = false,
+)
+
+data class AudioPlayerState(
+    val track: Track? = null,
+    val isPlaying: Boolean = false,
+    val progress: Float = 0f,
+)
+Critical State Invariants
+Stale Response Protection:
+loadSecondOrderForCurrent() only commits if state.orbit?.artist?.id == centerId.
+openArtistProfile() only commits if profile.open && profile.artist?.id == artist.id.
+generateYtmPlaylist() increments requestId on start, close, and "Change Options"; only commits if ytm.open && ytm.requestId == reqId. (In Kotlin Coroutines, also cancel the active Job.)
+Recent History Deduplication: Deduplicate by matching id (if numeric) OR case-insensitive name; prepend newest; cap at 24 items.
+Formatting Utilities:
+formatFans(n): >= 1M -> "X.XM", >= 10K -> "XXK", >= 1K -> "X.XK", else "N".
+formatDuration(sec): "M:SS".
+sanitizeNoEmDash(str): replaces \u2013 (en-dash) and \u2014 (em-dash) with ASCII '-'.
+6. Backend REST API & Third-Party Integrations
+REST Endpoints (server.mjs)
+All responses set Cache-Control: no-store. Request JSON bodies capped at 32 KB.
+Method & Path	Query / Body	Response (200 OK)
+GET /api/search	?q={artistName} (max 120 chars)	{ empty: true, query } OR { empty: false, orbit, alternateMatches }
+GET /api/artist/orbit	?id={id}&name={name} (also GET /api/artist/:numericId/orbit)	{ orbit }
+GET /api/artist/second-order	?id={id}&name={name} (also GET /api/artist/:numericId/second-order)	SecondOrderResponse
+GET /api/artist/profile	?id={id}&name={name} (name required)	{ profile }
+POST /api/ytm/build	{ artistId, artistName, offset: 0..200, includeSecondOrder, excludeTracks: string[], playlistStyle }	{ seedArtistName, includesSecondOrder, playlistStyle, playlistStyleLabel, entries, resolvedPlaylistUrl }
+POST /api/ytm/resolve-playlist	{ videoIds: string[], fallbackArtistName }	{ url }
+External Data Sources & Pipelines
+Deezer Public API (https://api.deezer.com) — no auth required:
+Artist search: /search/artist?q={q}&limit=10 (exact normalized-name match preferred; next 5 become alternateMatches).
+Artist detail & top tracks: /artist/{id}, /artist/{id}/top?limit=6 (or 5 for profile), /artist/{id}/related?limit=20 (for catalog grounding).
+Deep-cut fallback top-up (if Gemini returns < 25 tracks): /artist/{id}/albums?limit=12 (filtered to record_type == album|ep, max 4) -> /album/{albumId}/tracks?limit=20, reordered to favor mid/late album tracks (tracks.slice(2) before tracks.slice(0, 2)) while skipping top 5 hits.
+Track enrichment: /search/track?q=artist:"{artist}" track:"{title}"&limit=6 (fallback {artist} {title}) to attach album art + 30s MP3 previewUrl.
+External-only artists (not found on Deezer) receive synthetic ID ext:{urlEncodedLowerName} and externalOnly: true.
+MusicBrainz API (https://musicbrainz.org/ws/2/artist/) — requires User-Agent: BandOrbitPWA/1.0 (https://bandorbit.app):
+Search artist -> fetch /{mbid}?inc=artist-rels+genres+tags&fmt=json.
+Extracts member of band relations, collaboration/supporting/founder relations, genres, tags, begin-area, area, and life-span.begin (year).
+TheAudioDB (https://www.theaudiodb.com/api/v1/json/123/search.php?s={name}):
+Primary source for strBiographyEN, strGenre, strMood, strStyle, strCountry, intFormedYear.
+Wikipedia REST API (https://en.wikipedia.org/api/rest_v1/page/summary/{title}):
+Fallback biography if TheAudioDB bio is missing (<= 30 chars). Tries {name}_(band), {name}_(musician), {name}. Skips disambiguation pages and requires music keyword hints (band, musician, singer, album, rock, pop, jazz, etc.).
+extractBriefBio: takes up to 3 sentences within 340 chars (or truncates at 300 chars + ...).
+Profile Tag Classification:
+Splits tags on [/,;|·], Title-Cases words (preserving <= 3-char uppercase acronyms).
+Filters noise tags (length < 3, decades like 90s, nationalities like british/american/uk, seen live, spotify, grammy, male/female vocalists, etc.).
+Classifies tags containing any of 60 mood keywords (melancholic, atmospheric, dreamy, energetic, upbeat, dark, introspective, psychedelic, chill, aggressive, hypnotic, nostalgic, ethereal, lush, moody, haunting, groovy, raw, cinematic, nocturnal, driving, etc.) into moods (max 6); genres (max 6); remaining non-duplicate tags into styles (max 7).
+YouTube Video ID & YouTube Music Playlist Resolution:
+Video ID lookup (resolveYouTubeVideoId): Fetches https://www.youtube.com/results?search_query={artist}+{title}+{hint} (hint = official audio, or live {albumTitle} / live performance in Live mode) with desktop browser User-Agent, extracts first 11-char ID via /"videoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})"/ (fallback /"videoId":"([a-zA-Z0-9_-]{11})"/). Concurrency: 6.
+YTM Queue URL (resolveYouTubeMusicPlaylistUrl): Deduplicates up to 30 valid 11-char IDs, requests https://www.youtube.com/watch_videos?video_ids={csv} with redirect: manual (up to 4 hops, restricted to youtube.com / music.youtube.com HTTPS hosts) to capture the generated anonymous list= ID and rewrites to https://music.youtube.com/watch?v={firstVideoId}&list={listId}. Fallbacks: https://music.youtube.com/watch_videos?video_ids={csv} or YTM artist search if 0 IDs matched.
+Server In-Memory Bounded FIFO Caches:
+orbitCache (200), secondOrderCache (200), profileCache (200), deezerDeepCutsCache (200), playlistUrlCache (200), videoIdCache (500), deezerArtistLookupCache (600).
+7. Data Schemas
+Core Domain Models (JSON / Kotlin)
+JSON
+// Artist
+{
+  "id": "399",                 // Deezer numeric string OR "ext:<encoded>"
+  "name": "Radiohead",
+  "imageUrl": "https://...",   // picture_big fallback chain, nullable
+  "heroImageUrl": "https://...", // picture_xl fallback chain, nullable
+  "fanCount": 3250000,
+  "albumCount": 28,
+  "link": "https://www.deezer.com/artist/399",
+  "externalOnly": false,       // optional, true when not found on Deezer
+  "category": "Similar To",    // attached on relatedArtists items
+  "source": "AllMusic"         // "AllMusic" | "Last.fm" | "Catalog"
+}
+
+// Track
+{
+  "id": "123456",
+  "title": "Subterranean Homesick Alien",
+  "artistName": "Radiohead",
+  "albumTitle": "OK Computer",
+  "coverUrl": "https://...",
+  "durationSeconds": 267,
+  "previewUrl": "https://cdns-preview-..." // 30s MP3, nullable
+}
+
+// ArtistOrbit (returned in /api/search & /api/artist/orbit)
+{
+  "artist": { /* Artist */ },
+  "relatedArtists": [ /* Deduplicated prioritized Artist[] (AllMusic categories then Last.fm) */ ],
+  "topTracks": [ /* up to 6 Track */ ],
+  "research": {
+    "mode": "simple",
+    "primarySource": "AllMusic | Last.fm (Fallback) | AllMusic + Last.fm | AllMusic + Catalog (Grounded)",
+    "allMusicCategories": [
+      { "key": "similarTo", "heading": "Similar To", "artists": [ /* Artist[] */ ] }
+    ],
+    "lastFmSimilar": [ /* Artist[] */ ],
+    "lastFmTags": ["Alternative Rock"],
+    "sideProjectNotes": ["..."],
+    "transparencyNote": "nullable string",
+    "sources": [{ "uri": "https://...", "title": "...", "domainLabel": "AllMusic|Last.fm|Deezer|MusicBrainz|Wikipedia|Discogs" }]
+  }
+}
+
+// SecondOrderResponse (returned in /api/artist/second-order)
+{
+  "centerArtistId": "399",
+  "innerParents": [ /* up to 6 prioritized 1st-order Artist */ ],
+  "secondOrderArtists": [
+    {
+      "artist": { /* Artist */ },
+      "connectedVia": [ /* parent Artist[] */ ],
+      "connections": [
+        { "viaArtist": "Portishead", "viaArtistId": "123", "relationship": "Similar To", "source": "AllMusic|Last.fm|Catalog" }
+      ],
+      "isRecurring": true // connections.length >= 2
+    }
+  ],
+  "recurringSecondOrder": [ /* filtered isRecurring == true */ ],
+  "lineageGroups": [{ "parent": { /* Artist */ }, "discoveries": [ /* non-recurring items */ ] }],
+  "expandedCount": 6,
+  "totalFirstOrderCount": 24,
+  "expandedFirstOrderNames": ["..."],
+  "transparencyNote": "nullable string",
+  "sources": [{ "uri": "https://...", "title": "...", "domainLabel": "..." }]
+}
+
+// ArtistProfile (returned in /api/artist/profile)
+{
+  "artist": { /* Artist */ },
+  "origin": "Abingdon, United Kingdom",
+  "formedYear": "1985",
+  "briefBio": "...",
+  "fullBio": "...",
+  "genres": ["Alternative Rock"],
+  "moods": ["Melancholic"],
+  "styles": ["Art Rock"],
+  "topTracks": [ /* up to 5 Track */ ]
+}
+
+// PlaylistEntry (inside /api/ytm/build response.entries[])
+{
+  "track": { /* Track */ },
+  "artistId": "399",
+  "orbitOrder": 0,             // 0 = center, 1 = 1st-order, 2 = 2nd-order
+  "isDeepCut": true,
+  "styleId": "deep-cuts",      // deep-cuts | live | high-energy | chill | focus
+  "styleBadge": "DEEP CUT",    // DEEP CUT | LIVE | HIGH ENERGY | CHILL | FOCUS
+  "cutReason": "Hypnotic OK Computer late-side gem",
+  "isSelected": true,
+  "videoId": "d1tQFX_9ct0"     // 11-char YouTube ID or null
+}
+Gemini Structured Output responseSchema Definitions
+FIRST_ORDER_SCHEMA (required: primarySource, allMusic, lastFmSimilar, lastFmTags, sideProjectNotes, transparencyNote):
+primarySource: STRING
+allMusic: OBJECT { similarTo: STRING[], influencedBy: STRING[], followers: STRING[], associatedWith: STRING[], memberOf: STRING[] }
+lastFmSimilar: STRING[]
+lastFmTags: STRING[]
+sideProjectNotes: STRING[]
+transparencyNote: STRING
+SECOND_ORDER_SCHEMA (required: expandedFirstOrderNames, discoveries, transparencyNote):
+expandedFirstOrderNames: STRING[]
+discoveries: ARRAY<OBJECT> { name: STRING, connections: ARRAY<{ viaArtist: STRING, relationship: STRING, source: STRING }> }
+transparencyNote: STRING
+DEEP_CUTS_SCHEMA (used for all 5 playlist styles; required: tracks):
+tracks: ARRAY<OBJECT> { artistName: STRING, trackTitle: STRING, albumTitle: STRING, cutReason: STRING, orbitOrder: INTEGER }
+8. Gemini API Execution, System Instructions & Exact Prompts
+Model, SDK & Execution Pipeline (callGeminiStructured)
+Model: gemini-4-hydrogen
+SDK Config: responseMimeType: "application/json", responseSchema, systemInstruction. Do not pass deprecated temperature/topP/topK/candidateCount or thinkingBudget to gemini-4-hydrogen.
+Two-Stage Execution Chain (when useSearch == true):
+Attempt 1 (Live Search Grounding): Adds tools: [{ googleSearch: {} }] (skipped if Date.now() < searchGroundingCooldownUntil).
+If Google Search + responseSchema returns HTTP 400, retries once with tools: [{ googleSearch: {} }] without responseSchema/responseMimeType, appending: "\n\nReturn ONLY a single valid JSON object matching the requested fields, with no markdown prose outside the JSON."
+Extracts verified clickable URLs from candidates[0].groundingMetadata.groundingChunks[].web.{uri, title} (max 12).
+On HTTP 429 (RESOURCE_EXHAUSTED), sets searchGroundingCooldownUntil = Date.now() + 60_000 (60-second cooldown) and falls through to Attempt 2.
+Attempt 2 (Catalog-Grounded Fallback): Runs without googleSearch tool using fallbackContents enriched with live Deezer & MusicBrainz catalog data.
+Transient Backoff: Retries once (600ms delay) on HTTP 503 (UNAVAILABLE), never loops on 429.
+JSON Extraction: Strips optional ```json ... ``` fences or slices from first { to last }.
+Call 1: First-Order Related Artists (useSearch: true, FIRST_ORDER_SCHEMA)
+System Instruction:
+Text
+You are executing the @related-artists music research workflow with @music-backend source verification.
+Primary Source Target (site:allmusic.com): Research the artist main AllMusic profile and /related breakdown across all five exact categories: Similar To, Influenced By, Followers, Associated With, and Member Of.
+Fallback & Enrichment Targets (site:last.fm, site:en.wikipedia.org, site:discogs.com): Trigger a Last.fm similar-artists lookup (/music/<Artist-Slug>/+similar and +tags) whenever AllMusic lacks a profile, blocks access, or yields fewer than 3 verified related artists, and cross-reference Wikipedia/Discogs for verified side projects or band memberships.
+Strict Rules:
+- NEVER fabricate artist connections, albums, or unverified entries. Only include real, well-established musical relationships.
+- Deduplicate entries within each category and omit empty categories by returning empty arrays.
+- Be transparent in transparencyNote if any indexed AllMusic or Last.fm list appears partial or truncated.
+- Avoid em-dashes and en-dashes everywhere; use standard hyphens (-) instead.
+Primary User Prompt (with Search Grounding):
+Text
+Research first-order related artists for: "${artistName}"
+Search site:allmusic.com for "${artistName}" related artists (Similar To, Influenced By, Followers, Associated With, Member Of).
+If AllMusic has fewer than 3 verified artists or is restricted, search site:last.fm for "${artistName}" similar artists and tags, and cross-reference Wikipedia/Discogs for band memberships or side projects.
+Return clean JSON matching the schema.
+Fallback User Prompt (without Search Grounding, pre-populated from Deezer + MusicBrainz):
+Text
+Organize verified first-order related artists for: "${artistName}" into AllMusic's five categories (Similar To, Influenced By, Followers, Associated With, Member Of) plus notable genre/style tags and side-project notes.
+Live Google Search grounding is currently rate-limited, so ground your classification on these live catalog signals plus well-established music history (never fabricate connections):
+- Live Deezer related artists: ${deezerRelated.join(', ')}
+- Verified MusicBrainz Member Of / Band Members: ${memberOf.join(', ')}
+- Verified MusicBrainz Collaborations / Associated: ${associated.join(', ')}
+- Verified MusicBrainz Genre/Style Tags: ${tags.join(', ')}
+Set primarySource to "AllMusic + Catalog (Grounded)" and include a short transparencyNote explaining that live web search grounding was rate-limited so verified Deezer/MusicBrainz catalog context was used.
+(Post-processing: excludes seed artist, caps each AllMusic category at 12, lastFmSimilar at 14, resolves up to 32 unique names on Deezer with concurrency 8.)
+Call 2: Second-Order Extended Research (useSearch: true, SECOND_ORDER_SCHEMA)
+Selects up to 6 prioritized 1st-order innerParents (ordering Similar To, Influenced By, Followers, Similar Artists (via Last.fm) ahead of Associated With/Member Of).
+System Instruction:
+Text
+You are executing Step 2 (--extended Second-Order Research) of the @related-artists workflow via @music-backend.
+For each provided first-order artist, research their related artists on AllMusic first (Similar To, Influenced By, Followers), falling back to Last.fm (/music/<Artist-Slug>/+similar) whenever AllMusic cannot be retrieved.
+Strict Rules:
+- EXCLUDE the original primary seed artist ("${orbit.artist.name}") and exclude any of the already-listed first-order artists from discoveries.
+- Identify recurring second-order discoveries (artists linked to two or more first-order artists) as well as notable unique lineage discoveries.
+- For every connection, record the exact connecting first-order artist (viaArtist), relationship type (Similar To, Influenced By, Followers, Associated With, or Similar Artists), and source (AllMusic or Last.fm).
+- NEVER fabricate artists or connections. Only return verified connections found in search results.
+- Avoid em-dashes and en-dashes; use standard hyphens (-) only.
+Primary User Prompt:
+Text
+Original seed artist (EXCLUDE from second-order discoveries): "${orbit.artist.name}"
+First-order artists to expand (${innerParents.length} of ${totalFirstOrderCount} total):
+1. ${parent.name} (${parent.category})
+...
+Search site:allmusic.com (and fallback site:last.fm) for related artists of each first-order artist above.
+Return up to 24 verified second-order discoveries with exact lineage connections (highlighting recurring artists linked to 2+ first-order artists first).
+Fallback User Prompt (with live Deezer /related lists per parent):
+Text
+Original seed artist (EXCLUDE from second-order discoveries): "${orbit.artist.name}"
+First-order artists to expand (${innerParents.length} of ${totalFirstOrderCount} total):
+${parentListText}
+Live Google Search grounding is currently rate-limited. Ground your second-order lineage mapping on these live Deezer catalog signals plus well-established music relationships (never fabricate connections):
+- ${parent.name} live catalog related: ${relatedNames.join(', ')}
+...
+Return up to 24 verified second-order discoveries with exact lineage connections (highlighting recurring artists linked to 2+ first-order artists first). Use source "Deezer / Catalog" or "AllMusic" appropriately.
+(Post-processing: strictly strips seed + all 1st-order artists, matches viaArtist to innerParents, sorts by connections.length desc then fanCount desc, caps at 24, splits into recurringSecondOrder (>= 2 links) and lineageGroups.)
+Call 3: Curated 25-Track Playlist Builder (useSearch: false, DEEP_CUTS_SCHEMA)
+Rotates orbit.relatedArtists by offset (takes 18 in Simple mode, or 11 first-order + 10 second-order in Extended mode).
+User Prompt Template:
+Text
+Build a cohesive 25-track ${styleCfg.promptVerb} playlist seeded by: ${orbit.artist.name}.
+- Include 3 ${styleCfg.itemLabel} from ${orbit.artist.name} (orbitOrder: 0).
+- Include 1 to 2 ${styleCfg.itemLabel} each from these 1st-order related artists (orbitOrder: 1): ${chosenFirstNames}.
+[- Interleave 1 ${styleCfg.itemLabel} pick each from these 2nd-order related artists (orbitOrder: 2): ${chosenSecondNames}.]
+[- This is reshuffle pass #${offset}: explore different albums, eras, and standout picks than before.]
+[- Do NOT repeat any of these previously picked tracks: ${excludeList.join('; ')}]
+Exact System Instructions per Vibe (PLAYLIST_STYLES):
+deep-cuts (promptVerb: "DEEP CUTS", itemLabel: "deep cuts", youtubeHint: "official audio"):
+You are an obsessive music crate-digger curating a YouTube Music playlist that strictly emphasizes DEEP CUTS.
+Rules for Deep Cuts curation:
+Strictly AVOID each artist top 3 to 5 biggest radio hits, chart singles, or most-streamed signature songs.
+Prioritize beloved non-single album tracks, late-album standouts, cult fan favorites, standout B-sides, and underrated catalog gems.
+Only recommend real, released songs that actually exist in each artist discography.
+Keep cutReason crisp (3 to 7 words) explaining the deep cut vibe or album placement.
+Avoid em-dashes and en-dashes everywhere; use standard hyphens (-) only.
+live (promptVerb: "LIVE PERFORMANCES", itemLabel: "live tracks", youtubeHint: "live performance"):
+You are a concert archivist curating a YouTube Music playlist of standout LIVE performances.
+Rules for Live curation:
+Prioritize iconic live album recordings, celebrated concert versions, unplugged/acoustic sessions, BBC/KEXP/Tiny Desk live cuts, and legendary onstage renditions.
+Favor inspired live renditions and fan-favorite live cuts over generic studio singles.
+Put the live album, venue, or session name in albumTitle when known (e.g., "Live at Red Rocks", "MTV Unplugged", "From the Basement").
+Only recommend real songs performed live by each artist.
+Keep cutReason crisp (3 to 7 words) describing the live energy or session.
+Avoid em-dashes and en-dashes everywhere; use standard hyphens (-) only.
+high-energy (promptVerb: "HIGH ENERGY", itemLabel: "high-energy tracks", youtubeHint: "official audio"):
+You are a music curator building a HIGH ENERGY YouTube Music playlist built for momentum and intensity.
+Rules for High Energy curation:
+Prioritize uptempo, driving, loud, propulsive, anthemic, or adrenaline-fueled tracks from each artist.
+Avoid slow ballads or ambient interludes; favor punchy album standouts and deep energetic cuts alongside peak-intensity favorites.
+Only recommend real, released songs that actually exist in each artist discography.
+Keep cutReason crisp (3 to 7 words) highlighting the tempo, riff, or energy.
+Avoid em-dashes and en-dashes everywhere; use standard hyphens (-) only.
+chill (promptVerb: "CHILL", itemLabel: "chill tracks", youtubeHint: "official audio"):
+You are a late-night music selector curating a CHILL YouTube Music playlist.
+Rules for Chill curation:
+Prioritize mellow, atmospheric, downtempo, acoustic, dreamy, warm, and laid-back tracks from each artist.
+Avoid aggressive or chaotic tracks; favor immersive album cuts, gentle closers, and slow-burn gems.
+Only recommend real, released songs that actually exist in each artist discography.
+Keep cutReason crisp (3 to 7 words) describing the mellow mood or texture.
+Avoid em-dashes and en-dashes everywhere; use standard hyphens (-) only.
+focus (promptVerb: "FOCUS", itemLabel: "focus tracks", youtubeHint: "official audio"):
+You are a flow-state music curator crafting a FOCUS YouTube Music playlist for deep work, reading, or studying.
+Rules for Focus curation:
+Prioritize instrumentals, steady hypnotic grooves, motorik pulses, ambient textures, post-rock builds, and minimal-vocal or unobtrusive album cuts.
+Avoid jarring tempo shifts, abrasive screaming, or distracting novelty hooks; favor cohesive sonic flow and steady momentum.
+Only recommend real, released songs that actually exist in each artist discography.
+Keep cutReason crisp (3 to 7 words) highlighting the steady groove, texture, or instrumental focus.
+Avoid em-dashes and en-dashes everywhere; use standard hyphens (-) only.
+9. Android Jetpack Compose Implementation Notes
+Navigation & Top Chrome: Use a single Scaffold with a sticky top bar containing the brand row, OutlinedTextField search bar (ImeAction.Search), and animated AnimatedVisibility breadcrumb LazyRow for trail. Handle system Back (BackHandler) to close open modals first, pop the trail second, or return to HOME.
+Two-Pane Adaptive Layout: Use WindowSizeClass (WindowWidthSizeClass.Expanded / >= 900.dp) to switch between a single LazyColumn and a Row with a fixed 390.dp Spotlight pane + weighted 1f Related pane.
+Orbit Map Composable: Use a BoxWithConstraints square (aspectRatio(1f)) with a background Canvas drawing the dashed/solid rings (PathEffect.dashPathEffect) and connecting lines, plus positioned Box avatar composables using offset { IntOffset(...) } calculated from (cx + r * cos(angle), cy + r * sin(angle)).
+Playlist Options Radio Rows: Use Modifier.selectableGroup() on the Vibe Column and Scope Row/Column, and Modifier.selectable(selected, role = Role.RadioButton) on each styled card containing Material 3 RadioButton (tinted with the vibe's custom RadioButtonDefaults.colors(selectedColor = ...)) so the entire row is accessible and tappable.
+Audio Preview Controller: Bind a singleton ExoPlayer instance inside a PreviewAudioController injected into the ViewModel. Poll player.currentPosition / player.duration every 150ms in a coroutine while isPlaying == true to drive the 3.dp LinearProgressIndicator and rememberInfiniteTransition() for the 5500ms spinning disc animation.
+YouTube Music Launch & Share:
+Launch playlist: context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(resolvedPlaylistUrl))) — Android App Links will automatically route https://music.youtube.com/watch?v=...&list=... directly into the native YouTube Music app if installed.
+Share tracklist: Format identically to formatYtmShareText (Title, "{Style} Edition", numbered "{i}. {Artist} - {Title} [{Album}]" + track URL, footer "Play all in YouTube Music: {queueUrl}") and launch Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain"), title).

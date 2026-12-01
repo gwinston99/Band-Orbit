@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -126,11 +128,6 @@ fun SonicOrbitMap(
     label = "pulse_alpha",
   )
 
-  val canvasHeight by animateDpAsState(
-    targetValue = if (depthMode == OrbitDepthMode.EXTENDED_SECOND_ORDER) 468.dp else 412.dp,
-    label = "orbit_canvas_height",
-  )
-
   val primaryColor = MaterialTheme.colorScheme.primary
   val secondaryColor = MaterialTheme.colorScheme.secondary
   val tertiaryColor = MaterialTheme.colorScheme.tertiary
@@ -198,8 +195,10 @@ fun SonicOrbitMap(
 
         BoxWithConstraints(
           modifier = Modifier
+            .align(Alignment.CenterHorizontally)
             .fillMaxWidth()
-            .height(canvasHeight)
+            .widthIn(max = if (depthMode == OrbitDepthMode.EXTENDED_SECOND_ORDER) 500.dp else 440.dp)
+            .aspectRatio(1f)
             .clickable { onSelectNode(null) },
         ) {
           val density = LocalDensity.current
@@ -523,6 +522,8 @@ fun SonicOrbitMap(
                 Text(
                   text = if (isSecondOrder && viaNames.isNotBlank()) {
                     stringResource(R.string.badge_second_order_via, viaNames).uppercase()
+                  } else if (!artist.category.isNullOrBlank()) {
+                    "1ST ORDER · ${artist.category.uppercase()}"
                   } else {
                     stringResource(R.string.badge_first_order)
                   },
@@ -539,7 +540,11 @@ fun SonicOrbitMap(
                   overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                  text = stringResource(R.string.fans_label_format, formatFanCount(artist.fanCount)),
+                  text = if (artist.fanCount > 0) {
+                    stringResource(R.string.fans_label_format, formatFanCount(artist.fanCount))
+                  } else {
+                    artist.source ?: stringResource(R.string.external_artist_source_fallback)
+                  },
                   style = MaterialTheme.typography.labelMedium,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

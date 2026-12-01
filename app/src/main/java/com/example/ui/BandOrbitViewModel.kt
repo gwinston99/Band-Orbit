@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.app.Application
 import android.content.Context
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.audio.AudioPlaybackState
@@ -11,13 +12,14 @@ import com.example.data.ArtistOrbitData
 import com.example.data.ArtistProfile
 import com.example.data.ArtistProfileRepository
 import com.example.data.ArtistRepository
+import com.example.data.PlaylistStyle
 import com.example.data.RepoResult
 import com.example.data.SecondOrderOrbitData
 import com.example.data.Track
 import com.example.data.YtmPlaylistBuilderRepository
 import com.example.data.YtmPlaylistEntry
-import org.json.JSONArray
-import org.json.JSONObject
+import com.example.data.sanitizeNoEmDash
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -29,6 +31,10 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import org.json.JSONArray
+import org.json.JSONObject
+
+private const val TAG = "BandOrbitViewModel"
 
 enum class ExploreViewMode {
   CARDS,
@@ -39,6 +45,17 @@ enum class OrbitDepthMode {
   SIMPLE_FIRST_ORDER,
   EXTENDED_SECOND_ORDER,
 }
+
+enum class YtmModalStage {
+  CONFIGURE,
+  LOADING,
+  READY,
+}
+
+data class ParsedSearchInput(
+  val artistQuery: String,
+  val requestedDepth: OrbitDepthMode? = null,
+)
 
 sealed interface OrbitScreenState {
   data object Home : OrbitScreenState
@@ -67,17 +84,22 @@ data class RecentExploration(
 
 data class YtmPlaylistSheetState(
   val isOpen: Boolean = false,
+  val stage: YtmModalStage = YtmModalStage.CONFIGURE,
   val playlistTitle: String = "",
+  val titleCustomized: Boolean = false,
   val seedArtistName: String = "",
   val includesSecondOrder: Boolean = false,
+  val playlistStyle: PlaylistStyle = PlaylistStyle.DEEP_CUTS,
   val isBuildingTracks: Boolean = false,
   val isPreparingLaunch: Boolean = false,
   val resolvedPlaylistUrl: String? = null,
   val entries: List<YtmPlaylistEntry> = emptyList(),
+  val excludeTracks: List<String> = emptyList(),
   val resolvedCount: Int = 0,
   val totalCount: Int = 0,
   val errorMessage: String? = null,
   val shuffleOffset: Int = 0,
+  val requestId: Int = 0,
 ) {
   val selectedEntries: List<YtmPlaylistEntry>
     get() = entries.filter { it.isSelected }
@@ -101,6 +123,7 @@ data class BandOrbitUiState(
   val trail: List<Artist> = emptyList(),
   val selectedOrbitNode: Artist? = null,
   val recentExplorations: List<RecentExploration> = emptyList(),
+  val preferredPlaylistStyle: PlaylistStyle = PlaylistStyle.DEEP_CUTS,
   val profileSheet: ArtistProfileSheetState = ArtistProfileSheetState.Closed,
   val ytmPlaylistSheet: YtmPlaylistSheetState = YtmPlaylistSheetState(),
 )
@@ -108,6 +131,7 @@ data class BandOrbitUiState(
 private const val PREFS_NAME = "bandorbit_prefs"
 private const val KEY_RECENT_EXPLORATIONS = "recent_explorations_v1"
 private const val MAX_RECENT_EXPLORATIONS = 24
+private const val MAX_EXCLUDE_TRACKS = 50
 
 class BandOrbitViewModel(application: Application) : AndroidViewModel(application) {
   private val repository: ArtistRepository = ArtistRepository()
@@ -165,7 +189,7 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
     if (trimmedName.isEmpty()) return
     val normalized = entry.copy(name = trimmedName)
     val updated = (listOf(normalized) + _uiState.value.recentExplorations.filterNot { existing ->
-      (normalized.id != null && existing.id == normalized.id) ||
+      (normalized.id != null && normalized.id > 0L && existing.id == normalized.id) ||
         existing.name.equals(trimmedName, ignoreCase = true)
     }).take(MAX_RECENT_EXPLORATIONS)
     _uiState.update { it.copy(recentExplorations = updated) }
@@ -187,7 +211,7 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun openRecentExploration(entry: RecentExploration) {
-    if (entry.id != null) {
+    if (entry.id != null && entry.id > 0L) {
       exploreArtist(
         Artist(
           id = entry.id,
@@ -205,7 +229,7 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun onQueryChange(newQuery: String) {
-    _uiState.update { it.copy(query = newQuery) }
+    _uiState.update { it.copy(query = newQuery.take(120)) }
   }
 
   fun onClearQuery() {
@@ -266,11 +290,16 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
           }
         }
         is RepoResult.Error -> {
-          _uiState.update {
-            it.copy(
-              isLoadingSecondOrder = false,
-              secondOrderError = result.message,
-            )
+          _uiState.update { state ->
+            val currentLoadedId = (state.screenState as? OrbitScreenState.Loaded)?.orbit?.artist?.id
+            if (currentLoadedId == orbit.artist.id) {
+              state.copy(
+                isLoadingSecondOrder = false,
+                secondOrderError = result.message,
+              )
+            } else {
+              state.copy(isLoadingSecondOrder = false)
+            }
           }
         }
       }
@@ -282,35 +311,43 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun searchBand(bandName: String = _uiState.value.query) {
-    val trimmed = bandName.trim()
-    if (trimmed.isEmpty()) return
+    val parsed = parseSearchInput(bandName)
+    if (parsed.artistQuery.isEmpty()) return
+
+    val targetQuery = parsed.artistQuery
+    val nextDepthMode = parsed.requestedDepth ?: _uiState.value.depthMode
 
     activeJob?.cancel()
     secondOrderJob?.cancel()
-    lastRetryBlock = { searchBand(trimmed) }
+    playlistJob?.cancel()
+    lastRetryBlock = { searchBand(bandName) }
 
     _uiState.update { state ->
       state.copy(
-        query = trimmed,
+        query = targetQuery,
+        depthMode = nextDepthMode,
         relatedFilter = "",
         selectedOrbitNode = null,
         secondOrderData = null,
         isLoadingSecondOrder = false,
         secondOrderError = null,
         profileSheet = ArtistProfileSheetState.Closed,
-        ytmPlaylistSheet = YtmPlaylistSheetState(),
-        screenState = OrbitScreenState.Loading(targetName = trimmed, isSearch = true),
+        ytmPlaylistSheet = state.ytmPlaylistSheet.copy(
+          isOpen = false,
+          requestId = state.ytmPlaylistSheet.requestId + 1,
+        ),
+        screenState = OrbitScreenState.Loading(targetName = targetQuery, isSearch = true),
       )
     }
 
     activeJob = viewModelScope.launch {
-      when (val result = repository.searchAndLoadRelated(trimmed)) {
+      when (val result = repository.searchAndLoadRelated(targetQuery)) {
         is RepoResult.Success -> {
           val payload = result.value
           if (payload == null) {
             _uiState.update {
               it.copy(
-                screenState = OrbitScreenState.EmptySearch(trimmed),
+                screenState = OrbitScreenState.EmptySearch(targetQuery),
                 trail = emptyList(),
               )
             }
@@ -318,7 +355,7 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
             val loadedArtist = payload.primaryOrbit.artist
             recordRecentExploration(
               RecentExploration(
-                id = loadedArtist.id,
+                id = loadedArtist.id.takeIf { it > 0L },
                 name = loadedArtist.name,
                 imageUrl = loadedArtist.imageUrl,
                 fanCount = loadedArtist.fanCount,
@@ -352,6 +389,7 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
   fun exploreArtist(artist: Artist, replaceCurrentInTrail: Boolean = false) {
     activeJob?.cancel()
     secondOrderJob?.cancel()
+    playlistJob?.cancel()
     lastRetryBlock = { exploreArtist(artist, replaceCurrentInTrail) }
 
     val previousAlternates = if (replaceCurrentInTrail) {
@@ -360,8 +398,8 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
       emptyList()
     }
 
-    _uiState.update {
-      it.copy(
+    _uiState.update { state ->
+      state.copy(
         query = artist.name,
         relatedFilter = "",
         selectedOrbitNode = null,
@@ -369,7 +407,10 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
         isLoadingSecondOrder = false,
         secondOrderError = null,
         profileSheet = ArtistProfileSheetState.Closed,
-        ytmPlaylistSheet = YtmPlaylistSheetState(),
+        ytmPlaylistSheet = state.ytmPlaylistSheet.copy(
+          isOpen = false,
+          requestId = state.ytmPlaylistSheet.requestId + 1,
+        ),
         screenState = OrbitScreenState.Loading(targetName = artist.name, isSearch = false),
       )
     }
@@ -380,7 +421,7 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
           val orbit = result.value
           recordRecentExploration(
             RecentExploration(
-              id = orbit.artist.id,
+              id = orbit.artist.id.takeIf { it > 0L },
               name = orbit.artist.name,
               imageUrl = orbit.artist.imageUrl,
               fanCount = orbit.artist.fanCount,
@@ -392,7 +433,9 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
                 state.trail.dropLast(1) + orbit.artist
               }
               else -> {
-                val existingIdx = state.trail.indexOfFirst { it.id == orbit.artist.id }
+                val existingIdx = state.trail.indexOfFirst {
+                  it.id == orbit.artist.id || it.name.equals(orbit.artist.name, ignoreCase = true)
+                }
                 if (existingIdx >= 0) {
                   state.trail.take(existingIdx + 1)
                 } else {
@@ -445,11 +488,23 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
     profileJob = viewModelScope.launch {
       when (val result = profileRepository.loadArtistProfile(artist, knownTracks)) {
         is RepoResult.Success -> {
-          _uiState.update { it.copy(profileSheet = ArtistProfileSheetState.Loaded(result.value)) }
+          _uiState.update { state ->
+            val currentLoading = (state.profileSheet as? ArtistProfileSheetState.Loading)?.artist
+            if (currentLoading?.id == artist.id) {
+              state.copy(profileSheet = ArtistProfileSheetState.Loaded(result.value))
+            } else {
+              state
+            }
+          }
         }
         is RepoResult.Error -> {
-          _uiState.update {
-            it.copy(profileSheet = ArtistProfileSheetState.Error(artist, result.message))
+          _uiState.update { state ->
+            val currentLoading = (state.profileSheet as? ArtistProfileSheetState.Loading)?.artist
+            if (currentLoading?.id == artist.id) {
+              state.copy(profileSheet = ArtistProfileSheetState.Error(artist, result.message))
+            } else {
+              state
+            }
           }
         }
       }
@@ -461,45 +516,146 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
     _uiState.update { it.copy(profileSheet = ArtistProfileSheetState.Closed) }
   }
 
-  // --- YouTube Music Playlist Builder ---
+  // --- 3-Stage YouTube Music Playlist Builder ---
 
-  fun openYtmPlaylistBuilder(shuffleOffset: Int = 0) {
+  fun openYtmPlaylistBuilder() {
     val currentState = _uiState.value
     val loaded = currentState.screenState as? OrbitScreenState.Loaded ?: return
     val orbit = loaded.orbit
     val isExtendedMode = currentState.depthMode == OrbitDepthMode.EXTENDED_SECOND_ORDER
+    val style = currentState.preferredPlaylistStyle
 
     playlistJob?.cancel()
-    val defaultTitle = if (isExtendedMode) {
-      "${orbit.artist.name} · Extended Orbit Mix"
-    } else {
-      "${orbit.artist.name} & Related Artists"
-    }
+    val nextReqId = currentState.ytmPlaylistSheet.requestId + 1
 
-    _uiState.update {
-      val keepTitle = it.ytmPlaylistSheet.playlistTitle.isNotBlank() &&
-        it.ytmPlaylistSheet.seedArtistName == orbit.artist.name &&
-        it.ytmPlaylistSheet.includesSecondOrder == isExtendedMode
-      it.copy(
+    _uiState.update { state ->
+      state.copy(
         ytmPlaylistSheet = YtmPlaylistSheetState(
           isOpen = true,
-          playlistTitle = if (keepTitle) it.ytmPlaylistSheet.playlistTitle else defaultTitle,
+          stage = YtmModalStage.CONFIGURE,
+          playlistTitle = defaultPlaylistTitle(orbit.artist.name, isExtendedMode, style),
+          titleCustomized = false,
           seedArtistName = orbit.artist.name,
           includesSecondOrder = isExtendedMode,
-          isBuildingTracks = true,
+          playlistStyle = style,
+          isBuildingTracks = false,
+          isPreparingLaunch = false,
+          resolvedPlaylistUrl = null,
           entries = emptyList(),
+          excludeTracks = emptyList(),
           resolvedCount = 0,
           totalCount = 0,
           errorMessage = null,
-          shuffleOffset = shuffleOffset,
+          shuffleOffset = 0,
+          requestId = nextReqId,
+        )
+      )
+    }
+  }
+
+  fun onSelectPlaylistStyle(style: PlaylistStyle) {
+    _uiState.update { state ->
+      val sheet = state.ytmPlaylistSheet
+      val updatedTitle = if (!sheet.titleCustomized) {
+        defaultPlaylistTitle(sheet.seedArtistName, sheet.includesSecondOrder, style)
+      } else {
+        sheet.playlistTitle
+      }
+      state.copy(
+        preferredPlaylistStyle = style,
+        ytmPlaylistSheet = sheet.copy(
+          playlistStyle = style,
+          playlistTitle = updatedTitle,
+        ),
+      )
+    }
+  }
+
+  fun onSelectPlaylistScope(includeSecondOrder: Boolean) {
+    _uiState.update { state ->
+      val sheet = state.ytmPlaylistSheet
+      val updatedTitle = if (!sheet.titleCustomized) {
+        defaultPlaylistTitle(sheet.seedArtistName, includeSecondOrder, sheet.playlistStyle)
+      } else {
+        sheet.playlistTitle
+      }
+      state.copy(
+        ytmPlaylistSheet = sheet.copy(
+          includesSecondOrder = includeSecondOrder,
+          playlistTitle = updatedTitle,
+        ),
+      )
+    }
+  }
+
+  fun onPlaylistTitleChange(title: String) {
+    _uiState.update { state ->
+      state.copy(
+        ytmPlaylistSheet = state.ytmPlaylistSheet.copy(
+          playlistTitle = title,
+          titleCustomized = true,
+        )
+      )
+    }
+  }
+
+  fun returnToPlaylistOptions() {
+    playlistJob?.cancel()
+    _uiState.update { state ->
+      val sheet = state.ytmPlaylistSheet
+      state.copy(
+        ytmPlaylistSheet = sheet.copy(
+          stage = YtmModalStage.CONFIGURE,
+          isBuildingTracks = false,
+          errorMessage = null,
+          requestId = sheet.requestId + 1,
+        )
+      )
+    }
+  }
+
+  fun generateYtmPlaylist(isReshuffle: Boolean = false) {
+    val currentState = _uiState.value
+    val loaded = currentState.screenState as? OrbitScreenState.Loaded ?: return
+    val orbit = loaded.orbit
+    val sheet = currentState.ytmPlaylistSheet
+
+    val style = sheet.playlistStyle
+    val includeSecondOrder = sheet.includesSecondOrder
+    val nextOffset = if (isReshuffle) sheet.shuffleOffset + 5 else 0
+    val nextExcludeTracks = if (isReshuffle) {
+      val currentPicked = sheet.entries.map {
+        sanitizeNoEmDash("${it.track.artistName} - ${it.track.title}")
+      }
+      (sheet.excludeTracks + currentPicked).distinct().takeLast(MAX_EXCLUDE_TRACKS)
+    } else {
+      emptyList()
+    }
+
+    playlistJob?.cancel()
+    val reqId = sheet.requestId + 1
+
+    _uiState.update { state ->
+      state.copy(
+        ytmPlaylistSheet = state.ytmPlaylistSheet.copy(
+          isOpen = true,
+          stage = YtmModalStage.LOADING,
+          isBuildingTracks = true,
+          resolvedPlaylistUrl = null,
+          entries = emptyList(),
+          excludeTracks = nextExcludeTracks,
+          resolvedCount = 0,
+          totalCount = 0,
+          errorMessage = null,
+          shuffleOffset = nextOffset,
+          requestId = reqId,
         )
       )
     }
 
     playlistJob = viewModelScope.launch {
       try {
-        // When in Extended mode, include 2nd-order artists (fetching them on-demand if not ready yet)
-        val secondOrderArtists: List<Artist> = if (isExtendedMode) {
+        val secondOrderArtists: List<Artist> = if (includeSecondOrder) {
           val cached = _uiState.value.secondOrderData?.takeIf { it.centerArtistId == orbit.artist.id }
           val resolvedSecond = if (cached != null) {
             cached
@@ -526,43 +682,57 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
           emptyList()
         }
 
-        val seedEntries = playlistRepository.buildSeedTracklist(
+        val curatedEntries = playlistRepository.buildCuratedTracklist(
           orbit = orbit,
           secondOrderArtists = secondOrderArtists,
-          relatedOffset = shuffleOffset,
+          style = style,
+          relatedOffset = nextOffset,
+          excludeTracks = nextExcludeTracks,
           targetCount = YtmPlaylistBuilderRepository.TARGET_TRACK_COUNT,
         )
-        if (seedEntries.isEmpty()) {
-          _uiState.update {
-            it.copy(
-              ytmPlaylistSheet = it.ytmPlaylistSheet.copy(
+
+        if (!isPlaylistRequestActive(reqId)) return@launch
+
+        if (curatedEntries.isEmpty()) {
+          _uiState.update { state ->
+            if (!state.ytmPlaylistSheet.isOpen || state.ytmPlaylistSheet.requestId != reqId) return@update state
+            state.copy(
+              ytmPlaylistSheet = state.ytmPlaylistSheet.copy(
+                stage = YtmModalStage.READY,
                 isBuildingTracks = false,
-                errorMessage = "No tracks were found for ${orbit.artist.name} and related artists.",
+                errorMessage = "No ${style.label.lowercase()} tracks were found for ${orbit.artist.name}. Try another vibe or artist.",
               )
             )
           }
           return@launch
         }
 
-        _uiState.update {
-          it.copy(
-            ytmPlaylistSheet = it.ytmPlaylistSheet.copy(
+        // Transition to Stage 3 (READY) and stream YouTube Music ID matches concurrently
+        _uiState.update { state ->
+          if (!state.ytmPlaylistSheet.isOpen || state.ytmPlaylistSheet.requestId != reqId) return@update state
+          state.copy(
+            ytmPlaylistSheet = state.ytmPlaylistSheet.copy(
+              stage = YtmModalStage.READY,
               isBuildingTracks = false,
-              entries = seedEntries,
+              entries = curatedEntries,
               resolvedCount = 0,
-              totalCount = seedEntries.size,
+              totalCount = curatedEntries.size,
+              errorMessage = null,
             )
           )
         }
 
-        // Concurrently match tracks to real YouTube Music video IDs
         val semaphore = Semaphore(6)
         coroutineScope {
-          seedEntries.map { entry ->
+          curatedEntries.map { entry ->
             async {
               semaphore.withPermit {
-                val videoId = playlistRepository.resolveYouTubeVideoId(entry.track)
+                val videoId = playlistRepository.resolveYouTubeVideoId(entry.track, style)
+                if (!isPlaylistRequestActive(reqId)) return@withPermit
                 _uiState.update { state ->
+                  if (!state.ytmPlaylistSheet.isOpen || state.ytmPlaylistSheet.requestId != reqId) {
+                    return@update state
+                  }
                   val updatedList = state.ytmPlaylistSheet.entries.map { existing ->
                     if (existing.track.id == entry.track.id) {
                       existing.copy(videoId = videoId, isResolving = false)
@@ -583,23 +753,30 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
           }.awaitAll()
         }
 
-        // Pre-resolve native music.youtube.com playlist URL (with TLGG list ID)
-        val currentSheet = _uiState.value.ytmPlaylistSheet
+        if (!isPlaylistRequestActive(reqId)) return@launch
+
+        val latestSheet = _uiState.value.ytmPlaylistSheet
         val resolvedUrl = playlistRepository.resolveYouTubeMusicPlaylistUrl(
-          entries = currentSheet.entries,
-          fallbackArtistName = currentSheet.seedArtistName,
+          entries = latestSheet.entries,
+          fallbackArtistName = latestSheet.seedArtistName,
         )
         _uiState.update { state ->
+          if (!state.ytmPlaylistSheet.isOpen || state.ytmPlaylistSheet.requestId != reqId) return@update state
           state.copy(
             ytmPlaylistSheet = state.ytmPlaylistSheet.copy(resolvedPlaylistUrl = resolvedUrl)
           )
         }
+      } catch (e: CancellationException) {
+        throw e
       } catch (e: Exception) {
-        _uiState.update {
-          it.copy(
-            ytmPlaylistSheet = it.ytmPlaylistSheet.copy(
+        Log.e(TAG, "Playlist curation failed", e)
+        _uiState.update { state ->
+          if (!state.ytmPlaylistSheet.isOpen || state.ytmPlaylistSheet.requestId != reqId) return@update state
+          state.copy(
+            ytmPlaylistSheet = state.ytmPlaylistSheet.copy(
+              stage = YtmModalStage.READY,
               isBuildingTracks = false,
-              errorMessage = e.localizedMessage ?: "Failed to build playlist.",
+              errorMessage = e.localizedMessage ?: "Failed to curate playlist. Please try again.",
             )
           )
         }
@@ -607,10 +784,9 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  fun onPlaylistTitleChange(title: String) {
-    _uiState.update {
-      it.copy(ytmPlaylistSheet = it.ytmPlaylistSheet.copy(playlistTitle = title))
-    }
+  private fun isPlaylistRequestActive(reqId: Int): Boolean {
+    val sheet = _uiState.value.ytmPlaylistSheet
+    return sheet.isOpen && sheet.requestId == reqId
   }
 
   fun togglePlaylistEntry(trackId: Long) {
@@ -621,7 +797,7 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
       state.copy(
         ytmPlaylistSheet = state.ytmPlaylistSheet.copy(
           entries = updated,
-          resolvedPlaylistUrl = null, // Invalidate cached TLGG list when selection changes
+          resolvedPlaylistUrl = null,
         )
       )
     }
@@ -657,14 +833,18 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun shuffleYtmPlaylist() {
-    val nextOffset = _uiState.value.ytmPlaylistSheet.shuffleOffset + 7
-    openYtmPlaylistBuilder(shuffleOffset = nextOffset)
+    generateYtmPlaylist(isReshuffle = true)
   }
 
   fun closeYtmPlaylistBuilder() {
     playlistJob?.cancel()
-    _uiState.update {
-      it.copy(ytmPlaylistSheet = it.ytmPlaylistSheet.copy(isOpen = false))
+    _uiState.update { state ->
+      state.copy(
+        ytmPlaylistSheet = state.ytmPlaylistSheet.copy(
+          isOpen = false,
+          requestId = state.ytmPlaylistSheet.requestId + 1,
+        )
+      )
     }
   }
 
@@ -706,8 +886,8 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
     secondOrderJob?.cancel()
     profileJob?.cancel()
     playlistJob?.cancel()
-    _uiState.update {
-      it.copy(
+    _uiState.update { state ->
+      state.copy(
         query = "",
         relatedFilter = "",
         trail = emptyList(),
@@ -716,7 +896,10 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
         isLoadingSecondOrder = false,
         secondOrderError = null,
         profileSheet = ArtistProfileSheetState.Closed,
-        ytmPlaylistSheet = YtmPlaylistSheetState(),
+        ytmPlaylistSheet = state.ytmPlaylistSheet.copy(
+          isOpen = false,
+          requestId = state.ytmPlaylistSheet.requestId + 1,
+        ),
         screenState = OrbitScreenState.Home,
       )
     }
@@ -737,5 +920,41 @@ class BandOrbitViewModel(application: Application) : AndroidViewModel(applicatio
   override fun onCleared() {
     super.onCleared()
     previewPlayer.release()
+  }
+
+  companion object {
+    private val COMMAND_PREFIX_REGEX = Regex("^[@/]related-artists\\b\\s*", RegexOption.IGNORE_CASE)
+    private val EXTENDED_FLAG_REGEX = Regex("(^|\\s)--extended(?=\\s|$)", RegexOption.IGNORE_CASE)
+    private val SIMPLE_FLAG_REGEX = Regex("(^|\\s)--simple(?=\\s|$)", RegexOption.IGNORE_CASE)
+
+    fun parseSearchInput(raw: String): ParsedSearchInput {
+      var working = raw.trim().take(120)
+      working = working.replace(COMMAND_PREFIX_REGEX, "")
+
+      var requestedDepth: OrbitDepthMode? = null
+      if (EXTENDED_FLAG_REGEX.containsMatchIn(working)) {
+        requestedDepth = OrbitDepthMode.EXTENDED_SECOND_ORDER
+        working = working.replace(EXTENDED_FLAG_REGEX, " ")
+      }
+      if (SIMPLE_FLAG_REGEX.containsMatchIn(working)) {
+        requestedDepth = OrbitDepthMode.SIMPLE_FIRST_ORDER
+        working = working.replace(SIMPLE_FLAG_REGEX, " ")
+      }
+
+      val collapsed = working.replace(Regex("\\s+"), " ").trim()
+      return ParsedSearchInput(artistQuery = collapsed, requestedDepth = requestedDepth)
+    }
+
+    fun defaultPlaylistTitle(
+      artistName: String,
+      includesSecondOrder: Boolean,
+      style: PlaylistStyle,
+    ): String {
+      return if (includesSecondOrder) {
+        sanitizeNoEmDash("$artistName - Extended ${style.label} Mix")
+      } else {
+        sanitizeNoEmDash("$artistName - Related Artists ${style.label}")
+      }
+    }
   }
 }

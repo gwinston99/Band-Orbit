@@ -75,6 +75,8 @@ class ArtistProfileRepository(
         val tracksDeferred = async {
           if (knownTracks.isNotEmpty()) {
             knownTracks
+          } else if (artist.externalOnly || artist.id <= 0L) {
+            emptyList()
           } else {
             runCatching {
               deezerApi.getTopTracks(artist.id, limit = 5).data.map { it.toDomain(artist.name) }

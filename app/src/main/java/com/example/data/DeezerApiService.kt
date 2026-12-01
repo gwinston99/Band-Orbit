@@ -12,6 +12,12 @@ interface DeezerApiService {
     @Query("limit") limit: Int = 10,
   ): DeezerArtistListResponse
 
+  @GET("search/track")
+  suspend fun searchTracks(
+    @Query("q") query: String,
+    @Query("limit") limit: Int = 6,
+  ): DeezerTrackListResponse
+
   @GET("artist/{id}")
   suspend fun getArtist(
     @Path("id") artistId: Long,
@@ -27,5 +33,17 @@ interface DeezerApiService {
   suspend fun getTopTracks(
     @Path("id") artistId: Long,
     @Query("limit") limit: Int = 6,
+  ): DeezerTrackListResponse
+
+  @GET("artist/{id}/albums")
+  suspend fun getArtistAlbums(
+    @Path("id") artistId: Long,
+    @Query("limit") limit: Int = 12,
+  ): DeezerArtistAlbumListResponse
+
+  @GET("album/{id}/tracks")
+  suspend fun getAlbumTracks(
+    @Path("id") albumId: Long,
+    @Query("limit") limit: Int = 20,
   ): DeezerTrackListResponse
 }

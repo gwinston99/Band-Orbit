@@ -1,7 +1,12 @@
 package com.example.data
 
+import android.util.Log
+import com.example.ai.BandOrbitAiService
 import java.net.URLEncoder
+import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -12,10 +17,16 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
+private const val TAG = "YtmPlaylistBuilderRepo"
+
 data class YtmPlaylistEntry(
   val track: Track,
   val artistId: Long,
   val orbitOrder: Int = 1, // 0 = center artist, 1 = 1st-order related, 2 = 2nd-order related
+  val isDeepCut: Boolean = true,
+  val styleId: String = PlaylistStyle.DEEP_CUTS.id,
+  val styleBadge: String = PlaylistStyle.DEEP_CUTS.badge,
+  val cutReason: String = "",
   val isSelected: Boolean = true,
   val videoId: String? = null,
   val isResolving: Boolean = false,
@@ -31,113 +42,301 @@ data class YtmPlaylistEntry(
 
 class YtmPlaylistBuilderRepository(
   private val deezerApi: DeezerApiService = ArtistRepository.createDefaultApi(),
+  private val aiService: BandOrbitAiService = BandOrbitAiService(),
   private val httpClient: OkHttpClient = createHttpClient(),
 ) {
-  private val videoIdCache = LinkedHashMap<String, String>()
+  private val videoIdCache = ArtistRepository.createBoundedCache<String, String>(500)
+  private val playlistUrlCache = ArtistRepository.createBoundedCache<String, String>(200)
+  private val deezerDeepCutsCache = ArtistRepository.createBoundedCache<Long, List<Track>>(200)
+
+  private val noRedirectClient: OkHttpClient = httpClient.newBuilder()
+    .followRedirects(false)
+    .followSslRedirects(false)
+    .build()
 
   /**
-   * Collects up to [targetCount] (default 25) unique tracks across the center band,
-   * 1st-order related artists, and (when [secondOrderArtists] is provided in Extended mode)
-   * 2nd-order related artists interleaved for balanced discovery.
+   * Call 3: Curates a 25-track playlist in the requested [style] using Gemini AI, enriches each
+   * track via Deezer (album art + 30s MP3 preview), and tops up to 25 tracks using Deezer deep-cut
+   * album mining if Gemini returns fewer than 25 unique songs.
    */
-  suspend fun buildSeedTracklist(
+  suspend fun buildCuratedTracklist(
     orbit: ArtistOrbitData,
     secondOrderArtists: List<Artist> = emptyList(),
+    style: PlaylistStyle = PlaylistStyle.DEEP_CUTS,
     relatedOffset: Int = 0,
+    excludeTracks: List<String> = emptyList(),
     targetCount: Int = TARGET_TRACK_COUNT,
   ): List<YtmPlaylistEntry> = withContext(Dispatchers.IO) {
-    val entries = mutableListOf<YtmPlaylistEntry>()
-    val seenTrackIds = HashSet<Long>()
-
-    fun addTrack(track: Track, artistId: Long, order: Int): Boolean {
-      if (entries.size >= targetCount) return false
-      if (!seenTrackIds.add(track.id)) return false
-      entries.add(
-        YtmPlaylistEntry(
-          track = track,
-          artistId = artistId,
-          orbitOrder = order,
-          isSelected = true,
-          isResolving = true,
-        )
-      )
-      return true
-    }
-
-    // 1. Seed with up to 3 top tracks from the center artist
-    val centerTracks = orbit.topTracks
-    centerTracks.take(3).forEach { track ->
-      addTrack(track, orbit.artist.id, 0)
-    }
-
-    // 2. Rotate & select candidate related artists (1st-order only, or 1st + 2nd-order in Extended mode)
     fun rotate(list: List<Artist>, offset: Int): List<Artist> {
       if (list.isEmpty() || offset == 0) return list
-      val shift = offset % list.size
+      val shift = ((offset % list.size) + list.size) % list.size
       return list.drop(shift) + list.take(shift)
     }
 
     val includeSecondOrder = secondOrderArtists.isNotEmpty()
-    val chosenFirst = rotate(orbit.relatedArtists, relatedOffset).take(if (includeSecondOrder) 12 else 22)
+    val chosenFirst = rotate(orbit.relatedArtists, relatedOffset).take(if (includeSecondOrder) 11 else 18)
     val chosenSecond = if (includeSecondOrder) {
-      rotate(secondOrderArtists, relatedOffset).take(12)
+      rotate(secondOrderArtists, relatedOffset).take(10)
     } else {
       emptyList()
     }
 
-    // Interleave 1st-order and 2nd-order artists so playlists have a balanced blend
-    val candidates = mutableListOf<Pair<Artist, Int>>()
-    val maxLen = maxOf(chosenFirst.size, chosenSecond.size)
-    for (i in 0 until maxLen) {
-      if (i < chosenFirst.size) candidates.add(chosenFirst[i] to 1)
-      if (i < chosenSecond.size) candidates.add(chosenSecond[i] to 2)
+    val artistByKey = LinkedHashMap<String, Pair<Artist, Int>>().apply {
+      put(normalizeArtistKey(orbit.artist.name), orbit.artist to 0)
+      orbit.relatedArtists.forEach { putIfAbsent(normalizeArtistKey(it.name), it to 1) }
+      secondOrderArtists.forEach { putIfAbsent(normalizeArtistKey(it.name), it to 2) }
     }
 
-    // 3. Fetch top tracks (up to 4 each) concurrently for all candidate artists
+    val excludedTrackKeys = excludeTracks
+      .map { it.lowercase(Locale.US).trim() }
+      .toHashSet()
+
+    // 1. Call Gemini AI for 25 curated tracks matching the chosen vibe
+    val aiIdeas = aiService.curatePlaylist(
+      seedArtistName = orbit.artist.name,
+      style = style,
+      firstOrderNames = chosenFirst.map { it.name },
+      secondOrderNames = chosenSecond.map { it.name },
+      shuffleOffset = relatedOffset,
+      excludeTracks = excludeTracks,
+    )
+
+    // 2. Concurrently enrich AI track ideas via Deezer track search for covers & 30s MP3 previews
     val semaphore = Semaphore(6)
-    val artistPools = coroutineScope {
-      candidates.map { (artist, order) ->
+    val enrichedAiEntries = coroutineScope {
+      aiIdeas.map { idea ->
         async {
           semaphore.withPermit {
-            val tracks = runCatching {
-              deezerApi.getTopTracks(artist.id, limit = 4).data
-                .map { it.toDomain(artist.name) }
-            }.getOrDefault(emptyList())
-            Triple(artist, order, tracks)
+            val matchedArtistPair = artistByKey[normalizeArtistKey(idea.artistName)]
+            val artistId = matchedArtistPair?.first?.id
+              ?: -(abs(normalizeArtistKey(idea.artistName).hashCode().toLong()) + 1L)
+            val resolvedOrder = matchedArtistPair?.second ?: idea.orbitOrder.coerceIn(0, 2)
+
+            val deezerTrack = lookupDeezerTrack(
+              artistName = idea.artistName,
+              trackTitle = idea.trackTitle,
+            )
+
+            val track = if (deezerTrack != null) {
+              deezerTrack.copy(
+                albumTitle = idea.albumTitle.ifBlank { deezerTrack.albumTitle },
+              )
+            } else {
+              val syntheticId = -(abs("${idea.artistName}::${idea.trackTitle}".lowercase(Locale.US).hashCode().toLong()) + 10_000L)
+              Track(
+                id = syntheticId,
+                title = idea.trackTitle,
+                artistName = idea.artistName,
+                albumTitle = idea.albumTitle,
+                coverUrl = matchedArtistPair?.first?.imageUrl,
+                durationSeconds = 0,
+                previewUrl = null,
+              )
+            }
+
+            YtmPlaylistEntry(
+              track = track,
+              artistId = artistId,
+              orbitOrder = resolvedOrder,
+              isDeepCut = style == PlaylistStyle.DEEP_CUTS,
+              styleId = style.id,
+              styleBadge = style.badge,
+              cutReason = idea.cutReason.ifBlank { defaultReasonFor(style) },
+              isSelected = true,
+              isResolving = true,
+            )
           }
         }
       }.awaitAll()
     }
 
-    // 4. Round-robin across candidate pools (pass 0 = top track from each artist, pass 1..3 = fill to 25)
-    for (pass in 0 until 4) {
-      if (entries.size >= targetCount) break
-      for ((artist, order, tracks) in artistPools) {
-        if (entries.size >= targetCount) break
-        tracks.getOrNull(pass)?.let { track ->
-          addTrack(track, artist.id, order)
+    val finalEntries = mutableListOf<YtmPlaylistEntry>()
+    val seenTrackKeys = HashSet<String>()
+    val seenTrackIds = HashSet<Long>()
+
+    fun tryAddEntry(entry: YtmPlaylistEntry): Boolean {
+      if (finalEntries.size >= targetCount) return false
+      val key = "${normalizeArtistKey(entry.track.artistName)}::${normalizeArtistKey(entry.track.title)}"
+      if (key in seenTrackKeys || entry.track.id in seenTrackIds) return false
+      val excludeFmt = "${entry.track.artistName} - ${entry.track.title}".lowercase(Locale.US)
+      if (excludeFmt in excludedTrackKeys && finalEntries.size + 1 < targetCount) return false
+      seenTrackKeys.add(key)
+      seenTrackIds.add(entry.track.id)
+      finalEntries.add(entry)
+      return true
+    }
+
+    enrichedAiEntries.forEach { tryAddEntry(it) }
+
+    // 3. Deezer deep-cut fallback top-up if Gemini returned fewer than targetCount (25) unique tracks
+    if (finalEntries.size < targetCount) {
+      val topUpCandidates = buildList {
+        add(orbit.artist to 0)
+        val maxLen = maxOf(chosenFirst.size, chosenSecond.size)
+        for (i in 0 until maxLen) {
+          if (i < chosenFirst.size) add(chosenFirst[i] to 1)
+          if (i < chosenSecond.size) add(chosenSecond[i] to 2)
         }
+      }.filter { !it.first.externalOnly && it.first.id > 0L }
+
+      val topUpPools = coroutineScope {
+        topUpCandidates.take(16).map { (artist, order) ->
+          async {
+            semaphore.withPermit {
+              val cuts = fetchDeezerDeepCuts(artist)
+              Triple(artist, order, cuts)
+            }
+          }
+        }.awaitAll()
       }
-      // If still short after pass 0, mix in remaining center artist top tracks too
-      if (pass == 0 && entries.size < targetCount) {
-        centerTracks.drop(3).forEach { track ->
-          addTrack(track, orbit.artist.id, 0)
+
+      for (pass in 0 until 4) {
+        if (finalEntries.size >= targetCount) break
+        for ((artist, order, tracks) in topUpPools) {
+          if (finalEntries.size >= targetCount) break
+          tracks.getOrNull(pass)?.let { track ->
+            tryAddEntry(
+              YtmPlaylistEntry(
+                track = track,
+                artistId = artist.id,
+                orbitOrder = order,
+                isDeepCut = style == PlaylistStyle.DEEP_CUTS,
+                styleId = style.id,
+                styleBadge = style.badge,
+                cutReason = "Catalog album deep cut",
+                isSelected = true,
+                isResolving = true,
+              )
+            )
+          }
         }
       }
     }
 
-    entries
+    finalEntries
+  }
+
+  private suspend fun lookupDeezerTrack(artistName: String, trackTitle: String): Track? {
+    val cleanArtist = artistName.replace("\"", "").trim()
+    val cleanTitle = trackTitle.replace("\"", "").trim()
+    if (cleanArtist.isBlank() || cleanTitle.isBlank()) return null
+
+    // Primary structured query
+    val exactQuery = "artist:\"$cleanArtist\" track:\"$cleanTitle\""
+    val primaryHits = runCatching {
+      deezerApi.searchTracks(query = exactQuery, limit = 6).data
+    }.getOrDefault(emptyList())
+
+    val hits = if (primaryHits.isNotEmpty()) {
+      primaryHits
+    } else {
+      runCatching {
+        deezerApi.searchTracks(query = "$cleanArtist $cleanTitle", limit = 6).data
+      }.getOrDefault(emptyList())
+    }
+
+    val targetArtistKey = normalizeArtistKey(cleanArtist)
+    val targetTitleKey = normalizeArtistKey(cleanTitle)
+    val best = hits.firstOrNull { dto ->
+      val aKey = normalizeArtistKey(dto.artist?.name.orEmpty())
+      val tKey = normalizeArtistKey(dto.titleShort ?: dto.title)
+      (aKey.contains(targetArtistKey) || targetArtistKey.contains(aKey)) &&
+        (tKey.contains(targetTitleKey) || targetTitleKey.contains(tKey))
+    } ?: hits.firstOrNull { dto ->
+      val aKey = normalizeArtistKey(dto.artist?.name.orEmpty())
+      aKey.contains(targetArtistKey) || targetArtistKey.contains(aKey)
+    }
+
+    return best?.toDomain(fallbackArtistName = artistName)
   }
 
   /**
-   * Resolves a real YouTube video ID for a song by querying YouTube's public search results
-   * for "{artist} {title} official audio".
+   * Deezer deep-cut mining: fetches up to 4 studio albums/EPs, skips top 5 hits, and reorders
+   * mid/late album tracks (`tracks.drop(2) + tracks.take(2)`) ahead of opening singles.
    */
-  suspend fun resolveYouTubeVideoId(track: Track): String? = withContext(Dispatchers.IO) {
-    val cacheKey = "${track.artistName.lowercase()}::${track.title.lowercase()}"
-    videoIdCache[cacheKey]?.let { return@withContext it }
+  private suspend fun fetchDeezerDeepCuts(artist: Artist): List<Track> {
+    synchronized(deezerDeepCutsCache) { deezerDeepCutsCache[artist.id] }?.let { return it }
 
-    val query = "${track.artistName} ${track.title} official audio"
+    val result = runCatching {
+      val topHitKeys = runCatching {
+        deezerApi.getTopTracks(artist.id, limit = 5).data
+          .map { normalizeArtistKey(it.titleShort ?: it.title) }
+          .toSet()
+      }.getOrDefault(emptySet())
+
+      val albums = deezerApi.getArtistAlbums(artist.id, limit = 12).data
+        .filter { album ->
+          val type = album.recordType?.lowercase(Locale.US)
+          type == null || type == "album" || type == "ep"
+        }
+        .take(4)
+
+      val collected = mutableListOf<Track>()
+      for (album in albums) {
+        val rawTracks = runCatching {
+          deezerApi.getAlbumTracks(album.id, limit = 20).data
+        }.getOrDefault(emptyList())
+
+        val reordered = if (rawTracks.size > 2) {
+          rawTracks.drop(2) + rawTracks.take(2)
+        } else {
+          rawTracks
+        }
+        val cover = album.coverMedium ?: album.coverBig
+        reordered.forEach { dto ->
+          val titleKey = normalizeArtistKey(dto.titleShort ?: dto.title)
+          if (titleKey !in topHitKeys) {
+            collected.add(
+              dto.toDomain(
+                fallbackArtistName = artist.name,
+                fallbackAlbumTitle = album.title,
+                fallbackCoverUrl = cover,
+              )
+            )
+          }
+        }
+        if (collected.size >= 10) break
+      }
+
+      if (collected.isEmpty()) {
+        deezerApi.getTopTracks(artist.id, limit = 6).data.map { it.toDomain(artist.name) }
+      } else {
+        collected.distinctBy { it.id }.take(10)
+      }
+    }.getOrDefault(emptyList())
+
+    synchronized(deezerDeepCutsCache) { deezerDeepCutsCache[artist.id] = result }
+    return result
+  }
+
+  /**
+   * Resolves a real YouTube video ID for a song using the vibe-specific [style] search hint
+   * (`"official audio"`, or `"live {albumTitle}"` / `"live performance"` for Live mode).
+   */
+  suspend fun resolveYouTubeVideoId(
+    track: Track,
+    style: PlaylistStyle = PlaylistStyle.DEEP_CUTS,
+  ): String? = withContext(Dispatchers.IO) {
+    val cacheKey = "${style.id}::${track.artistName.lowercase(Locale.US)}::${track.title.lowercase(Locale.US)}"
+    synchronized(videoIdCache) { videoIdCache[cacheKey] }?.let { return@withContext it }
+
+    val hint = when (style) {
+      PlaylistStyle.LIVE -> {
+        val album = track.albumTitle.trim()
+        if (album.isNotBlank()) {
+          if (album.contains("live", ignoreCase = true) || album.contains("unplugged", ignoreCase = true)) {
+            album
+          } else {
+            "live $album"
+          }
+        } else {
+          style.youtubeHint
+        }
+      }
+      else -> style.youtubeHint
+    }
+
+    val query = "${track.artistName} ${track.title} $hint"
     val encoded = URLEncoder.encode(query, "UTF-8")
     val url = "https://www.youtube.com/results?search_query=$encoded"
 
@@ -150,28 +349,32 @@ class YtmPlaylistBuilderRepository(
       .header("Accept-Language", "en-US,en;q=0.9")
       .build()
 
-    val videoId = runCatching {
+    val videoId = try {
       httpClient.newCall(request).execute().use { response ->
         if (!response.isSuccessful) return@use null
         val body = response.body?.string().orEmpty()
-        // Prioritize videoRenderer entries (actual playable videos, not playlists/channels)
         val rendererMatch = VIDEO_RENDERER_REGEX.find(body)?.groupValues?.getOrNull(1)
         val fallbackMatch = VIDEO_ID_REGEX.find(body)?.groupValues?.getOrNull(1)
         val candidate = rendererMatch ?: fallbackMatch
         candidate?.takeIf { VALID_VIDEO_ID_REGEX.matches(it) }
       }
-    }.getOrNull()
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Log.w(TAG, "YouTube video lookup failed for ${track.title}", e)
+      null
+    }
 
     if (videoId != null) {
-      videoIdCache[cacheKey] = videoId
+      synchronized(videoIdCache) { videoIdCache[cacheKey] = videoId }
     }
     videoId
   }
 
   /**
    * Resolves a batch of YouTube video IDs into a native YouTube Music playlist URL
-   * (`https://music.youtube.com/watch?v={firstId}&list={TLGG...}`) by following YouTube's
-   * server-side `watch_videos` redirect and rewriting the host to `music.youtube.com`.
+   * (`https://music.youtube.com/watch?v={firstId}&list={TLGG...}`) by following up to 4 manual
+   * redirect hops restricted to youtube.com / music.youtube.com HTTPS hosts.
    */
   suspend fun resolveYouTubeMusicPlaylistUrl(
     entries: List<YtmPlaylistEntry>,
@@ -182,13 +385,14 @@ class YtmPlaylistBuilderRepository(
       .mapNotNull { it.videoId }
       .filter { VALID_VIDEO_ID_REGEX.matches(it) }
       .distinct()
+      .take(30)
 
     if (ids.isEmpty()) {
       return@withContext buildYouTubeMusicMixSearchUrl(fallbackArtistName)
     }
 
     val cacheKey = ids.joinToString(",")
-    playlistUrlCache[cacheKey]?.let { return@withContext it }
+    synchronized(playlistUrlCache) { playlistUrlCache[cacheKey] }?.let { return@withContext it }
 
     val seedUrl = "https://www.youtube.com/watch_videos?video_ids=$cacheKey"
     val resolved = runCatching {
@@ -196,7 +400,6 @@ class YtmPlaylistBuilderRepository(
       var foundListId: String? = null
       var foundVideoId: String? = ids.first()
 
-      // Follow up to 4 redirect hops manually to extract the server-generated TLGG list ID
       for (hop in 0 until 4) {
         val req = Request.Builder()
           .url(currentUrl)
@@ -222,13 +425,16 @@ class YtmPlaylistBuilderRepository(
           }
 
           if (response.isRedirect && !location.isNullOrBlank()) {
-            currentUrl = if (location.startsWith("http")) {
+            val nextUrl = if (location.startsWith("http")) {
               location
             } else {
               "https://www.youtube.com$location"
             }
+            if (!isAllowedYouTubeHost(nextUrl)) {
+              return@runCatching null
+            }
+            currentUrl = nextUrl
           } else {
-            // Check response body canonical URL if no Location header contained list=
             val body = response.body?.string().orEmpty()
             val bodyList = LIST_PARAM_REGEX.find(body)?.groupValues?.getOrNull(1)
             if (bodyList != null) {
@@ -246,15 +452,23 @@ class YtmPlaylistBuilderRepository(
     }.getOrNull()
 
     val finalUrl = resolved ?: buildPlaylistQueueUrl(entries, fallbackArtistName)
-    playlistUrlCache[cacheKey] = finalUrl
+    synchronized(playlistUrlCache) { playlistUrlCache[cacheKey] = finalUrl }
     finalUrl
   }
 
-  private val playlistUrlCache = LinkedHashMap<String, String>()
-  private val noRedirectClient: OkHttpClient = httpClient.newBuilder()
-    .followRedirects(false)
-    .followSslRedirects(false)
-    .build()
+  private fun isAllowedYouTubeHost(url: String): Boolean {
+    return url.startsWith("https://www.youtube.com/") ||
+      url.startsWith("https://youtube.com/") ||
+      url.startsWith("https://music.youtube.com/")
+  }
+
+  private fun defaultReasonFor(style: PlaylistStyle): String = when (style) {
+    PlaylistStyle.DEEP_CUTS -> "Underrated album deep cut"
+    PlaylistStyle.HIGH_ENERGY -> "High-momentum standout track"
+    PlaylistStyle.FOCUS -> "Steady groove for deep focus"
+    PlaylistStyle.LIVE -> "Celebrated live performance"
+    PlaylistStyle.CHILL -> "Atmospheric late-night cut"
+  }
 
   companion object {
     const val TARGET_TRACK_COUNT = 25
@@ -275,6 +489,7 @@ class YtmPlaylistBuilderRepository(
         .mapNotNull { it.videoId }
         .filter { VALID_VIDEO_ID_REGEX.matches(it) }
         .distinct()
+        .take(30)
 
       return if (ids.isNotEmpty()) {
         "https://music.youtube.com/watch_videos?video_ids=${ids.joinToString(",")}"
@@ -290,15 +505,23 @@ class YtmPlaylistBuilderRepository(
 
     fun formatShareableTracklist(
       playlistTitle: String,
+      style: PlaylistStyle,
       entries: List<YtmPlaylistEntry>,
       queueUrl: String,
     ): String {
       val selected = entries.filter { it.isSelected }
       return buildString {
-        appendLine(playlistTitle)
+        appendLine(sanitizeNoEmDash(playlistTitle))
+        appendLine("${style.label} Edition")
         appendLine()
         selected.forEachIndexed { idx, entry ->
-          appendLine("${idx + 1}. ${entry.track.artistName} — ${entry.track.title}")
+          val albumSuffix = entry.track.albumTitle
+            .takeIf { it.isNotBlank() }
+            ?.let { " [${sanitizeNoEmDash(it)}]" }
+            .orEmpty()
+          appendLine(
+            sanitizeNoEmDash("${idx + 1}. ${entry.track.artistName} - ${entry.track.title}$albumSuffix")
+          )
           appendLine("   ${entry.youtubeMusicTrackUrl}")
         }
         appendLine()
