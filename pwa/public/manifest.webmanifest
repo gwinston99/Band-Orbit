@@ -1,0 +1,26 @@
+{
+  "name": "BandOrbit — Related Artists Explorer",
+  "short_name": "BandOrbit",
+  "description": "Search any band to map 1st and 2nd-order related artists, inspect genres, moods & styles, preview top tracks, and build YouTube Music playlists.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#100D13",
+  "theme_color": "#100D13",
+  "categories": ["music", "entertainment"],
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

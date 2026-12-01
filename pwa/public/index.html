@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#100D13" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="description" content="Search any band or artist to map 1st and 2nd-order related artists, inspect genres, moods & styles, preview top tracks, and build YouTube Music playlists." />
+  <title>BandOrbit — Related Artists Explorer</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/png" href="/icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="/icons/icon-192.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Syne:wght@700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sticky Header & Search -->
+    <header class="top-header">
+      <div class="header-inner">
+        <div class="brand-row">
+          <button id="brandHomeBtn" class="brand-btn" type="button" aria-label="Return to BandOrbit home">
+            <span class="brand-disc" aria-hidden="true">◎</span>
+            <span class="brand-text">
+              <span class="brand-title">BandOrbit</span>
+              <span class="brand-tagline">RELATED ARTISTS EXPLORER</span>
+            </span>
+          </button>
+          <div class="header-actions">
+            <button id="installPwaBtn" class="pill-btn accent-mint hidden" type="button">Install App</button>
+            <button id="backHomeBtn" class="icon-btn hidden" type="button" aria-label="Return to start">←</button>
+          </div>
+        </div>
+
+        <form id="searchForm" class="search-form" autocomplete="off">
+          <div class="search-input-wrap">
+            <span class="search-icon" aria-hidden="true">⌕</span>
+            <input
+              id="bandInput"
+              type="search"
+              placeholder="Type a band or artist name…"
+              aria-label="Band or artist name"
+              maxlength="120"
+            />
+            <button id="clearSearchBtn" class="clear-btn hidden" type="button" aria-label="Clear search">✕</button>
+          </div>
+          <button id="searchSubmitBtn" class="primary-btn" type="submit">Find</button>
+        </form>
+
+        <nav id="trailBar" class="trail-bar hidden" aria-label="Exploration trail"></nav>
+      </div>
+    </header>
+
+    <!-- Main Dynamic View -->
+    <main id="mainContent" class="main-content"></main>
+
+    <!-- Floating 30s Audio Preview Mini-Player -->
+    <aside id="miniPlayer" class="mini-player hidden" aria-label="Track preview player">
+      <div class="mini-player-row">
+        <div id="miniArtWrap" class="mini-art"></div>
+        <div class="mini-meta">
+          <div id="miniStatus" class="mini-status">NOW SPINNING · 30S PREVIEW</div>
+          <div id="miniTitle" class="mini-title"></div>
+          <div id="miniArtist" class="mini-artist"></div>
+        </div>
+        <button id="miniToggleBtn" class="icon-btn primary-tint" type="button" aria-label="Play or pause preview">▶</button>
+        <button id="miniStopBtn" class="icon-btn" type="button" aria-label="Stop preview">✕</button>
+      </div>
+      <div class="mini-progress-track">
+        <div id="miniProgressBar" class="mini-progress-bar"></div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Artist Profile Modal Sheet -->
+  <div id="profileModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="profileModalTitle">
+    <div class="modal-sheet">
+      <div id="profileModalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- YouTube Music Playlist Builder Modal Sheet -->
+  <div id="ytmModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ytmModalTitle">
+    <div class="modal-sheet">
+      <div id="ytmModalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

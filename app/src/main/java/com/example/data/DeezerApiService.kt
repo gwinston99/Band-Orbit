@@ -1,0 +1,31 @@
+package com.example.data
+
+import retrofit2.http.GET
+import retrofit2.http.Path
+import retrofit2.http.Query
+
+interface DeezerApiService {
+
+  @GET("search/artist")
+  suspend fun searchArtists(
+    @Query("q") query: String,
+    @Query("limit") limit: Int = 10,
+  ): DeezerArtistListResponse
+
+  @GET("artist/{id}")
+  suspend fun getArtist(
+    @Path("id") artistId: Long,
+  ): DeezerArtistDto
+
+  @GET("artist/{id}/related")
+  suspend fun getRelatedArtists(
+    @Path("id") artistId: Long,
+    @Query("limit") limit: Int = 24,
+  ): DeezerArtistListResponse
+
+  @GET("artist/{id}/top")
+  suspend fun getTopTracks(
+    @Path("id") artistId: Long,
+    @Query("limit") limit: Int = 6,
+  ): DeezerTrackListResponse
+}

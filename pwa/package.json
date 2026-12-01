@@ -1,0 +1,13 @@
+{
+  "name": "bandorbit-pwa",
+  "version": "5.0.0",
+  "description": "BandOrbit Progressive Web App — Related Artists Explorer, 1st/2nd-order Sonic Orbit Map, Artist Profiles, and YouTube Music Playlist Builder.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

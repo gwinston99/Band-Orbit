@@ -1,0 +1,6 @@
+{
+  "name": "BandOrbit",
+  "description": "Search any band or artist to explore related artists, traverse sonic orbits, and preview top tracks.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
